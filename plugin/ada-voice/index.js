@@ -1,0 +1,543 @@
+// ada-voice (server part, GLOBAL) — automatic voice for OpenCode sessions
+// from ANY project (plugin in ~/.config/opencode/plugins/).
+//
+// When a session finishes its turn (session.execution.succeeded event),
+// it reads aloud a short SUMMARY of the agent's final reply (the full reply
+// stays in the session) using the same channel as `ada`:
+// <ADA_HOME>/scripts/spoken-summary.py (model summary, local fallback) →
+// <ADA_HOME>/scripts/speakable.py (strips markdown and trims) →
+// <ADA_HOME>/skill/tts-speak/scripts/speak.sh (edge-tts Ximena → piper → espeak).
+//
+// ADA_HOME is the Ada project (source of scripts, .env and log): resolved
+// with ADA_VOICE_HOME if set; otherwise auto-detected via the plugin
+// symlink (~/.config/opencode/plugins/ada-voice → <repo>/plugin/ada-voice).
+//
+// Skipped:
+//   - the `ada` voice session (ADA_TITLE, default "Ada (voz)"): the ada
+//     loop itself speaks those (avoids double voice);
+//   - child sessions (subagents);
+//   - sessions that are not active: the TUI part records the voice focus
+//     in .ada/voice-focus.json (the session the user works in) and only
+//     that one is read; with no focus recorded, all are read;
+//   - when ADA_VOICE_AUTO_SPEAK=0 in ADA_HOME's .env.
+//
+// Deduplication: the service runs setup() once per active location (all in
+// the same process), so there are several subscriptions to the same event.
+// State is shared via globalThis and only the first read of each turn is
+// played (key: session + message id).
+//
+// Configuration (file <ADA_HOME>/.env, same keys as `ada`):
+//   ADA_VOICE_AUTO_SPEAK  1/0 (default 0; enabled automatically on the
+//                         first voice use: /ada in the TUI or running ada)
+//   ADA_TITLE             session title to exclude (default "Ada (voz)")
+//   ADA_MAX_SPEAK         max characters read (default 1200)
+//   ADA_SPEAK_SUMMARY     1 = summarize the reply with the model before
+//                         reading it (default 1; 0 = read the full reply)
+//   ADA_TTS_BACKEND       auto|edge|piper|espeak (default auto)
+//   ADA_VOICE_DRY_RUN     1 = don't play; log what would be read
+//
+// The server's stdout goes to /dev/null, so diagnostics are written to
+// .ada/plugin-ada-voice.log.
+//
+// Notes on the opencode v2.4.4 API (empirically verified):
+//   - the event payload comes in event.data (NOT event.properties);
+//   - ctx.session.context({sessionID}) returns messages with `type`
+//     ("user"/"assistant"/"idle") and the parts in `content`
+//     ([{type:"reasoning"|"text", text}]);
+//   - ctx.session.get({sessionID}) returns the session with `title`.
+
+import {
+  appendFileSync,
+  existsSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs"
+import { spawn } from "node:child_process"
+import { dirname, join } from "node:path"
+import { fileURLToPath } from "node:url"
+import { Plugin } from "@opencode/plugin"
+
+// Ada project: scripts, .env and log. Resolution order:
+//   1. ADA_VOICE_HOME (explicit);
+//   2. auto-detection: this file lives in <repo>/plugin/ada-voice/ and the
+//      plugin is installed as a symlink (~/.config/opencode/plugins/ada-voice
+//      → <repo>/plugin/ada-voice), so we resolve the link and go up two
+//      levels; validated with a characteristic repo file;
+//   3. last resort: original development location.
+function resolveAdaHome() {
+  if (process.env.ADA_VOICE_HOME) return process.env.ADA_VOICE_HOME
+  try {
+    const self = realpathSync(fileURLToPath(import.meta.url))
+    const candidate = join(dirname(self), "..", "..")
+    if (existsSync(join(candidate, "scripts", "speakable.py"))) return candidate
+  } catch {
+    /* broken symlink or unexpected layout → fallback */
+  }
+  return "/home/raul/Nextcloud/gitlab/ada"
+}
+
+const ADA_HOME = resolveAdaHome()
+
+let LOG_FILE = null // set in setup
+
+function log(msg) {
+  const line = `${new Date().toISOString()} ${msg}`
+  console.log(`ada-voice: ${msg}`)
+  if (LOG_FILE) {
+    try {
+      appendFileSync(LOG_FILE, line + "\n")
+    } catch {
+      /* never fail because of the log */
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Configuration: project .env (simple KEY=value; # comments)
+// ---------------------------------------------------------------------------
+
+function readEnvFile(path) {
+  const env = {}
+  let txt
+  try {
+    txt = readFileSync(path, "utf8")
+  } catch {
+    return env // no .env → defaults
+  }
+  for (const line of txt.split("\n")) {
+    if (line.trim().startsWith("#")) continue
+    const m = line.match(/^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)\s*$/)
+    if (!m) continue
+    let v = m[2]
+    if ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'"))) {
+      v = v.slice(1, -1)
+    } else {
+      v = v.replace(/\s+#.*$/, "") // inline comment (unquoted)
+    }
+    env[m[1]] = v
+  }
+  return env
+}
+
+// Mirror of ada's resolve_model_ref(): full "provider/model" reference. With a
+// custom provider (ADA_PROVIDER_URL set), a bare model id gets the provider
+// name prefixed; otherwise the value is used as-is (opencode global config).
+function resolveModelRef(env) {
+  let m = env.ADA_MODEL ?? "strata-3060/qwen4-35b-a3b-q4_k_xl_kvq4-3060"
+  if (env.ADA_PROVIDER_URL && !m.includes("/")) {
+    m = `${env.ADA_PROVIDER_NAME ?? "ada"}/${m}`
+  }
+  return m
+}
+
+function buildCfg(env) {
+  return {
+    // Default 0: automatic reading is enabled on the first voice use
+    // (/ada in the TUI, or running ada), which writes ADA_VOICE_AUTO_SPEAK=1.
+    autoSpeak: (env.ADA_VOICE_AUTO_SPEAK ?? "0") !== "0",
+    skipTitle: env.ADA_TITLE ?? "Ada (voz)",
+    maxSpeak: Number.parseInt(env.ADA_MAX_SPEAK ?? "1200", 10) || 1200,
+    summarize: (env.ADA_SPEAK_SUMMARY ?? "1") !== "0",
+    modelRef: resolveModelRef(env),
+    backend: env.ADA_TTS_BACKEND || "auto",
+    dryRun: env.ADA_VOICE_DRY_RUN === "1",
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Playback: spoken-summary.py (model summary) → speakable.py (strips markdown)
+// → speak.sh (synthesizes and plays)
+// ---------------------------------------------------------------------------
+
+// State shared between plugin instances via globalThis: the OpenCode service
+// runs setup() once per location/instance in the same process, so there are
+// N subscriptions to the same event. Without this shared state, each
+// subscription would read the same reply and it would be heard several times
+// (also, killCurrent() could not cut another instance's playback).
+const G = (globalThis.__adaVoiceState ??= {
+  current: null,    // { py, sh } of the playback in progress
+  summary: null,    // spoken-summary.py child in progress (cut on a new answer)
+  reads: new Map(), // turn key → timestamp of the last read
+  speakToken: 0,    // token of the playback marked in voice-busy.json
+})
+// Repairs preexisting state: an earlier version of the plugin (without a
+// token) could have created this object and, since the service is a daemon
+// that survives TUI restarts and hot reloads, the old object persists.
+// Without this repair, `speakToken += 1` on undefined would give NaN and
+// the playback flag would never be cleared (NaN !== NaN).
+if (typeof G.speakToken !== "number" || !Number.isFinite(G.speakToken)) {
+  G.speakToken = 0
+}
+
+const READ_DEDUP_MS = 10_000 // window: a repeated identical read → ignored
+
+// Playback flag: the TUI part (voice loop) uses it to know while it is
+// speaking and not listen again until it finishes (prevents the microphone
+// from capturing the very answer being read aloud).
+const BUSY_FILE = join(ADA_HOME, ".ada", "voice-busy.json")
+
+function markSpeaking() {
+  G.speakToken += 1
+  try {
+    writeFileSync(BUSY_FILE, JSON.stringify({ ts: Date.now(), token: G.speakToken }) + "\n")
+  } catch {
+    /* not fatal */
+  }
+  return G.speakToken
+}
+
+function unmarkSpeaking(token) {
+  // Only skipped if there is a NEWER and valid mark. NaN is never equal to
+  // itself: with contaminated state (previous versions without a token) we
+  // must always clear, never block forever.
+  if (Number.isFinite(token) && Number.isFinite(G.speakToken) && token !== G.speakToken) return
+  try {
+    rmSync(BUSY_FILE, { force: true })
+  } catch {
+    /* already gone */
+  }
+}
+
+// Kills speak.sh and its ENTIRE process group. speak.sh runs the audio
+// player (ffplay/aplay/paplay/pw-play) as its own child: killing only the
+// bash would leave the player ORPHANED, still playing and overlapping the
+// next answer (heard as "duplicate"). That is why speak.sh is spawned with
+// detached:true (leader of its own group) and the whole group is killed here.
+function killTree(child) {
+  if (child.exitCode !== null || child.signalCode !== null) return // already dead
+  try {
+    process.kill(-child.pid, "SIGTERM") // whole group: bash + player
+  } catch {
+    try {
+      child.kill()
+    } catch {
+      /* already dead */
+    }
+    return
+  }
+  // Escalation in case the group ignores SIGTERM: after 2 s, SIGKILL.
+  const t = setTimeout(() => {
+    try {
+      process.kill(-child.pid, "SIGKILL")
+    } catch {
+      /* already dead */
+    }
+  }, 2000)
+  t.unref?.()
+}
+
+function killCurrent() {
+  const h = G.current
+  if (h) {
+    G.current = null
+    h.killed = true // intentional cut: must not be logged as a failure
+    log("cut the previous playback (new answer or plugin unloaded)")
+    try {
+      h.py.kill()
+    } catch {
+      /* already dead */
+    }
+    killTree(h.sh)
+  }
+  const s = G.summary
+  if (s) {
+    G.summary = null
+    try {
+      s.kill() // cut an in-progress summary (a newer answer supersedes it)
+    } catch {
+      /* already dead */
+    }
+  }
+}
+
+// true if this turn (session+message) was already read within READ_DEDUP_MS.
+function alreadyRead(key) {
+  const now = Date.now()
+  for (const [k, t] of G.reads) {
+    if (now - t > READ_DEDUP_MS) G.reads.delete(k)
+  }
+  if (G.reads.has(key)) return true
+  G.reads.set(key, now)
+  return false
+}
+
+// ---------------------------------------------------------------------------
+// Voice focus: the TUI part records the user's active session in
+// .ada/voice-focus.json (when using /ada and when switching tabs). Only that
+// session is read aloud; with no focus recorded, all are read (default).
+// ---------------------------------------------------------------------------
+
+const FOCUS_FILE = join(ADA_HOME, ".ada", "voice-focus.json")
+let focusCache = { mtimeMs: -1, data: null }
+
+function focusedSessionID() {
+  let st
+  try {
+    st = statSync(FOCUS_FILE)
+  } catch {
+    return null // no focus file
+  }
+  if (st.mtimeMs === focusCache.mtimeMs) {
+    return typeof focusCache.data?.sessionID === "string" ? focusCache.data.sessionID : null
+  }
+  try {
+    const data = JSON.parse(readFileSync(FOCUS_FILE, "utf8"))
+    focusCache = { mtimeMs: st.mtimeMs, data }
+    return typeof data?.sessionID === "string" ? data.sessionID : null
+  } catch {
+    return null
+  }
+}
+
+// Summarizes the reply with the model (spoken-summary.py) before speaking it.
+// Returns a Promise with the summary; on any failure (spawn error, non-zero
+// exit, empty output) it resolves with the original text so the full reply is
+// read instead of nothing. The child is tracked in G.summary so killCurrent()
+// can cut it when a newer answer supersedes this one.
+function summarizeForVoice(text, cfg) {
+  return new Promise((resolve) => {
+    const summaryPy = join(ADA_HOME, "scripts", "spoken-summary.py")
+    let child
+    try {
+      child = spawn("python3", [summaryPy, "--model", cfg.modelRef, "--cwd", ADA_HOME], {
+        stdio: ["pipe", "pipe", "ignore"],
+      })
+    } catch (e) {
+      resolve(text) // cannot spawn → read the full reply
+      return
+    }
+    G.summary = child
+    let out = ""
+    let settled = false
+    const done = (val) => {
+      if (settled) return
+      settled = true
+      if (G.summary === child) G.summary = null
+      resolve(val)
+    }
+    child.stdout.on("data", (d) => {
+      out += d
+    })
+    child.on("error", () => done(text))
+    child.on("close", (code) => {
+      const s = out.trim()
+      done(code === 0 && s ? s : text) // failure → read the full reply
+    })
+    child.stdin.on("error", () => {}) // the summarizer may exit early
+    child.stdin.write(text)
+    child.stdin.end()
+  })
+}
+
+// Plays `text` through speakable.py → speak.sh. The busy flag was already
+// marked by the caller (before summarizing) and its token is passed in; the
+// flag is cleared when playback ends. killCurrent() is the caller's job.
+function speak(text, cfg, token) {
+  const speakablePy = join(ADA_HOME, "scripts", "speakable.py")
+  const speakSh = join(ADA_HOME, "skill", "tts-speak", "scripts", "speak.sh")
+  const py = spawn("python3", [speakablePy, "--max", String(cfg.maxSpeak)], {
+    stdio: ["pipe", "pipe", "ignore"],
+  })
+  const sh = spawn(speakSh, ["--backend", cfg.backend], {
+    stdio: ["pipe", "ignore", "ignore"],
+    // Own process group: allows cutting speak.sh + the audio player (its
+    // child) together, without leaving orphan audio playing.
+    detached: true,
+  })
+  py.stdin.on("error", () => {}) // speak.sh may close early (empty text)
+  py.stdout.pipe(sh.stdin)
+  py.stdin.write(text)
+  py.stdin.end()
+  const handle = { py, sh }
+  G.current = handle
+  sh.on("exit", (code, signal) => {
+    if (G.current === handle) G.current = null
+    unmarkSpeaking(token)
+    // An intentional cut (killCurrent when a new answer arrives, or
+    // dispose) is not a failure: a null code was exactly that case.
+    if (!handle.killed && code !== 0) {
+      log(`playback failed (speak.sh code ${code}${signal ? `, signal ${signal}` : ""})`)
+    }
+  })
+  py.on("error", (e) => {
+    log(`cannot run speakable.py: ${e.message}`)
+    unmarkSpeaking(token)
+  })
+  sh.on("error", (e) => {
+    log(`cannot run speak.sh: ${e.message}`)
+    unmarkSpeaking(token)
+  })
+}
+
+// ---------------------------------------------------------------------------
+// Defensive extraction of the last assistant text
+// ---------------------------------------------------------------------------
+
+function messageRole(m) {
+  // context() returns messages with `type` ("user"/"assistant"/"idle");
+  // role variants are accepted in case the shape changes in future versions.
+  return m?.type ?? m?.role ?? m?.info?.role ?? m?.message?.role
+}
+
+function messageParts(m) {
+  const parts = m?.content ?? m?.parts ?? m?.info?.parts ?? m?.message?.parts
+  return Array.isArray(parts) ? parts : []
+}
+
+function extractFinalText(messages) {
+  if (!Array.isArray(messages)) return ""
+  // Only the LAST assistant message: if it has no text (e.g. only tool
+  // calls), nothing old from previous turns is read.
+  for (let i = messages.length - 1; i >= 0; i--) {
+    if (messageRole(messages[i]) !== "assistant") continue
+    const texts = []
+    for (const p of messageParts(messages[i])) {
+      if (typeof p === "string") texts.push(p)
+      else if (p?.type === "text" && typeof p.text === "string") texts.push(p.text)
+    }
+    return texts.join("\n").trim()
+  }
+  return ""
+}
+
+// id of the last assistant message: unique key per turn for the
+// deduplication between subscriptions.
+function lastAssistantMessageId(messages) {
+  if (!Array.isArray(messages)) return null
+  for (let i = messages.length - 1; i >= 0; i--) {
+    if (messageRole(messages[i]) !== "assistant") continue
+    const m = messages[i]
+    return m.id ?? m.messageID ?? m.info?.id ?? m.message?.id ?? null
+  }
+  return null
+}
+
+// ---------------------------------------------------------------------------
+// Plugin
+// ---------------------------------------------------------------------------
+
+export default Plugin.define({
+  id: "ada-voice",
+  setup(ctx) {
+    LOG_FILE = join(ADA_HOME, ".ada", "plugin-ada-voice.log")
+    log(`loaded (global; ada: ${ADA_HOME})`)
+
+    const controller = new AbortController()
+
+    void (async () => {
+      try {
+        for await (const event of ctx.event.subscribe({
+          types: ["session.execution.succeeded"],
+          signal: controller.signal,
+        })) {
+          // The payload comes in event.data in v2.4.4; other shapes are
+          // accepted in case it changes in future versions.
+          const sessionID =
+            event.data?.sessionID ??
+            event.properties?.sessionID ??
+            event.payload?.sessionID ??
+            event.sessionID
+          if (!sessionID) continue
+          handleTurn(ctx, sessionID).catch((e) =>
+            log(`error processing the turn: ${e?.message ?? e}`),
+          )
+        }
+      } catch (e) {
+        log(`event subscription error: ${e?.message ?? e}`)
+      }
+    })()
+
+    return () => {
+      controller.abort()
+      killCurrent()
+      // Invalidate any handleTurn in flight (e.g. awaiting a summary): its
+      // token becomes stale and it will skip speaking. Clear the busy flag.
+      G.speakToken += 1
+      try {
+        rmSync(BUSY_FILE, { force: true })
+      } catch {
+        /* already gone */
+      }
+    }
+  },
+})
+
+async function handleTurn(ctx, sessionID) {
+  const cfg = buildCfg(readEnvFile(join(ADA_HOME, ".env")))
+  if (!cfg.autoSpeak) return
+
+  // Only the user's active session (voice focus recorded by the TUI).
+  const focused = focusedSessionID()
+  if (focused && focused !== sessionID) {
+    log(`not reading session ${sessionID} (not active; focus: ${focused})`)
+    return
+  }
+
+  let session = null
+  try {
+    session = await ctx.session.get({ sessionID })
+  } catch (e) {
+    log(`ctx.session.get failed for ${sessionID}: ${e?.message ?? e}`)
+    return
+  }
+  if (!session) {
+    log(`session ${sessionID} not found`)
+    return
+  }
+  const title = session.title ?? ""
+  // Subagents and child sessions: don't read (noise).
+  if (session.parentID || session.parent_id) return
+  // The `ada` voice session: the ada loop already speaks it (avoids double voice).
+  if (title === cfg.skipTitle) {
+    log(`skipping voice session «${title}» (${sessionID})`)
+    return
+  }
+
+  let messages = []
+  try {
+    messages = await ctx.session.context({ sessionID })
+  } catch (e) {
+    log(`ctx.session.context failed for ${sessionID}: ${e?.message ?? e}`)
+    return
+  }
+  const text = extractFinalText(messages)
+  if (!text) {
+    log(`turn of ${sessionID} has no final text to read`)
+    return
+  }
+  // Deduplication: the service runs setup() once per location and all of
+  // them subscribe to the same event; only the first read of each turn speaks.
+  const lastId = lastAssistantMessageId(messages)
+  const key = lastId
+    ? `${sessionID}:${lastId}`
+    : `${sessionID}:${text.length}:${Math.floor(Date.now() / READ_DEDUP_MS)}`
+  if (alreadyRead(key)) {
+    log(`duplicate read ignored (${sessionID})`)
+    return
+  }
+  if (cfg.dryRun) {
+    log(`[DRY-RUN] session «${title}» (${sessionID}): would read ${text.length} chars`)
+    return
+  }
+  // Cut any previous playback and mark busy BEFORE summarizing, so the TUI
+  // does not resume listening while we prepare the spoken summary (the busy
+  // flag is what tells the voice loop "I am still producing audio").
+  killCurrent()
+  const token = markSpeaking()
+  let spoken = text
+  if (cfg.summarize) {
+    spoken = await summarizeForVoice(text, cfg)
+    // If a newer answer arrived during summarization, this token is stale:
+    // the newer handleTurn already re-marked; skip speaking this one.
+    if (token !== G.speakToken) {
+      unmarkSpeaking(token)
+      log(`summary skipped, superseded by a newer answer (${sessionID})`)
+      return
+    }
+  }
+  log(`reading answer of session «${title}» (${sessionID}, ${spoken.length} chars)`)
+  speak(spoken, cfg, token)
+}

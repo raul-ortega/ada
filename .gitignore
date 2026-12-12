@@ -1,0 +1,13 @@
+# ada runtime state (session id, audio temp files)
+.ada/
+
+# Local config: the user's .env and the config generated from it
+# (the generated one contains the api key → never to git)
+.env
+.opencode/opencode.json
+
+# Python STT environment (created by `ada setup`)
+.venv-stt/
+
+__pycache__/
+*.pyc
