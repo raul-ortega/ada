@@ -10,7 +10,7 @@ Named after Ada Lovelace, the first programmer in history.
 - **100% local speech-to-text**: faster-whisper on CPU; your audio never leaves the machine.
 - **Multilingual text-to-speech**: answers are read aloud **in the language they are written in** (es/en/fr/de/it/pt/ca) with automatic language detection. TTS backends: edge-tts (neural, online), piper (100% local) and espeak-ng (last resort).
 - **Spoken summaries**: the model compresses each answer into a short spoken reply instead of reading the whole result (the full answer stays in the session). Disable with `ADA_SPEAK_SUMMARY=0`.
-- **Interim progress voice**: while the agent works, Ada speaks a brief note describing what each step does in a few words ("Checking the repository…", "Compiling the project…" — without naming files) so you hear the steps advancing — not only the final answer. Throttled (max one note every `ADA_INTERIM_INTERVAL` s). Disable with `ADA_INTERIM_SPEAK=0`.
+- **Interim progress voice**: while the agent works, Ada speaks a brief note per step with **the agent's own narration** between tool calls — a couple of cleaned sentences about what it is answering/doing at each iteration ("B2g running, hands off the bench" … "They finished, now I compare phases"), never the raw commands — so you hear the steps advancing, not only the final answer. Throttled (max one note every `ADA_INTERIM_INTERVAL` s). Disable with `ADA_INTERIM_SPEAK=0`.
 - **Persistent, resumable sessions**: everything Ada does stays in an OpenCode session you can reopen by hand at any time.
 - **Voice mode in any project**: a global OpenCode plugin (`/ada`) adds continuous voice to any TUI session.
 - **Optional wake word**: forward only the utterances that contain it.
@@ -35,7 +35,7 @@ Named after Ada Lovelace, the first programmer in history.
 
 1. **Input**: Ada listens continuously (energy VAD calibrated against ambient noise): when it detects your voice it records, and stops after a few seconds of silence → local transcription with faster-whisper (the audio never leaves the machine).
 2. **Agent**: the text is sent to the persistent OpenCode session (`opencode run --session`). The agent can use tools and work on whatever you ask.
-3. **Output**: while the agent works, a **brief progress note** is spoken as each tool/step starts (so you hear it advancing); then the final answer is **summarized by the model** into a short spoken reply (the full answer stays in the session), cleaned of markdown (code, tables, links…) and read aloud through the `tts-speak` skill. The voice follows the language of the text. Set `ADA_SPEAK_SUMMARY=0` to read the full (truncated) answer, or `ADA_INTERIM_SPEAK=0` to skip the interim notes.
+3. **Output**: while the agent works, a **brief progress note** is spoken per step with the agent's narration between tool calls (so you hear it advancing); then the final answer is **summarized by the model** into a short spoken reply (the full answer stays in the session), cleaned of markdown (code, tables, links…) and read aloud through the `tts-speak` skill. The voice follows the language of the text. Set `ADA_SPEAK_SUMMARY=0` to read the full (truncated) answer, or `ADA_INTERIM_SPEAK=0` to skip the interim notes.
 
 ### Sessions: everything stays in OpenCode
 
@@ -111,7 +111,7 @@ Main keys:
 | `ADA_VOICE_DRY_RUN` | `0` | `1` = the plugin does not play audio; it records in `.ada/plugin-ada-voice.log` what it would have read. |
 | `ADA_MAX_SPEAK` | `1200` | Max characters read aloud. |
 | `ADA_SPEAK_SUMMARY` | `1` | `1` = summarize the reply with the model before reading it; `0` = read the full (truncated) reply. |
-| `ADA_INTERIM_SPEAK` | `1` | `1` = brief spoken progress note as each tool/step starts; `0` = only the final answer. |
+| `ADA_INTERIM_SPEAK` | `1` | `1` = brief spoken note per step with the agent's narration between tool calls; `0` = only the final answer. |
 | `ADA_INTERIM_INTERVAL` | `10` | Minimum seconds between two interim progress notes (throttle). |
 | `ADA_TTS_BACKEND` | `auto` | `auto`\|`edge`\|`piper`\|`espeak`. |
 | `ADA_AUTO` | `1` | `1` → `--auto` in `opencode run` (the agent runs tools without asking approval). |
@@ -124,7 +124,7 @@ On top of `ada`'s voice loop, the project ships a global OpenCode plugin that lo
 
 - **Voice mode (`/ada on` / `/ada off`; a bare `/ada` also turns it on)**: continuous voice in the active TUI session — you record via microphone (auto VAD), it is transcribed locally and sent to that session; then it listens again for the next command without typing anything. A **busy flag** (`.ada/voice-busy.json`) keeps Ada from listening to herself: every sound she makes (the answer being read aloud, interim progress notes, her own `tts-speak` calls) marks it, and the voice loop waits before recording and CUTS any recording that starts while she is speaking (the audio is discarded, never sent).
 - **Read-aloud (output)**: when the active session finishes its turn, a short **model summary** of the final answer is read through the same channel as `ada` (the full answer stays in the session); the voice follows the language of the text. `ADA_SPEAK_SUMMARY=0` reads the full answer instead.
-- **Interim progress (output)**: while the turn runs, a brief note describing what each step does is spoken ("Checking the repository…", without naming files), throttled to one note every `ADA_INTERIM_INTERVAL` s and only for the focused session. `ADA_INTERIM_SPEAK=0` disables it.
+- **Interim progress (output)**: while the turn runs, a brief note per step with the agent's narration between tool calls is spoken (what it is answering at each iteration, not the commands), throttled to one note every `ADA_INTERIM_INTERVAL` s and only for the focused session. `ADA_INTERIM_SPEAK=0` disables it.
 - **Voice focus**: only the session you are working on is read aloud. Without a recorded focus, all are read.
 - It skips `ada`'s own voice session (to avoid speaking twice) and child sessions (subagents). If a new answer arrives while one is being read, the previous one is cut.
 - **Locating the ada project**: the plugin is installed as a symlink into the repo and finds it automatically (scripts, `.env`, log). If you move or copy the plugin elsewhere, set `ADA_VOICE_HOME=/path/to/ada`.
@@ -151,10 +151,10 @@ ada/
 │   ├── vad.py             ← energy VAD: detects voice, stops on silence
 │   ├── wake.py            ← wake-word filter (ADA_WAKE_WORD)
 │   ├── oc-parse.py        ← parses the JSONL of `opencode run` (last step)
-│   ├── oc-interim.py      ← CLI watcher: speaks interim progress notes from the JSONL stream
+│   ├── oc-interim.py      ← CLI watcher: speaks interim notes from the agent's narration (JSONL stream)
 │   ├── speakable.py       ← markdown → speakable text + size limit
 │   ├── spoken-summary.py  ← reply → short spoken summary (model, local fallback)
-│   └── interim-note.py    ← tool + language → brief progress note (shared by CLI + plugin)
+│   └── interim-note.py    ← step narration + language → brief spoken note (shared by CLI + plugin)
 ├── skill/
 │   └── tts-speak/         ← multilingual TTS: speak.sh (edge/piper/espeak) + setup-voice.sh
 ├── .opencode/             ← local config generated from .env (gitignored)

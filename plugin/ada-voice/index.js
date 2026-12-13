@@ -8,13 +8,17 @@
 // <ADA_HOME>/scripts/speakable.py (strips markdown and trims) →
 // <ADA_HOME>/skill/tts-speak/scripts/speak.sh (edge-tts Ximena → piper → espeak).
 //
-// While the turn runs (session.tool.called events), it also speaks a BRIEF
-// interim progress note per tool/step describing WHAT runs in a few words
-// ("Checking the repository…", "Compiling the project…" — never naming files),
-// throttled (ADA_INTERIM_INTERVAL) so the user hears the steps advancing — not
-// only the final answer. Commands that make ada speak herself (tts-speak) are
-// silent. Disable with ADA_INTERIM_SPEAK=0. The note text comes from
-// <ADA_HOME>/scripts/interim-note.py (shared with the `ada` CLI watcher).
+// While the turn runs, it also speaks a BRIEF interim note per step: the
+// agent's own narration text between tool calls (session.text.ended), cleaned
+// and trimmed to a couple of sentences ("B2g running, hands off the bench" …
+// "They finished, now I compare phases") — what the agent is answering at
+// each iteration, NOT the raw commands. A pending note is spoken when the
+// stream proves the turn continues (session.tool.called at execution start) or
+// after INTERIM_DELAY_MS of quiet stream (a long tool is running); the last
+// text is the final answer and is discarded (the summary read covers it).
+// Throttled (ADA_INTERIM_INTERVAL). Disable with ADA_INTERIM_SPEAK=0. The
+// note text comes from <ADA_HOME>/scripts/interim-note.py (shared with the
+// `ada` CLI watcher).
 //
 // ADA_HOME is the Ada project (source of scripts, .env and log): resolved
 // with ADA_VOICE_HOME if set; otherwise auto-detected via the plugin
@@ -41,9 +45,9 @@
 //   ADA_MAX_SPEAK         max characters read (default 1200)
 //   ADA_SPEAK_SUMMARY     1 = summarize the reply with the model before
 //                         reading it (default 1; 0 = read the full reply)
-//   ADA_INTERIM_SPEAK     1 = brief spoken progress note as each tool/step
-//                         starts, describing what runs in a few words
-//                         (default 1; 0 = only the final answer)
+//   ADA_INTERIM_SPEAK     1 = brief spoken note per step with the agent's
+//                         narration between tool calls (default 1;
+//                         0 = only the final answer)
 //   ADA_INTERIM_INTERVAL  min seconds between two interim notes (default 10)
 //   ADA_TTS_BACKEND       auto|edge|piper|espeak (default auto)
 //   ADA_VOICE_DRY_RUN     1 = don't play; log what would be read
@@ -154,21 +158,15 @@ function buildCfg(env) {
     maxSpeak: Number.parseInt(env.ADA_MAX_SPEAK ?? "1200", 10) || 1200,
     summarize: (env.ADA_SPEAK_SUMMARY ?? "1") !== "0",
     modelRef: resolveModelRef(env),
-    // Interim progress notes: a brief spoken line as each tool/step starts, so
-    // the user hears the steps advancing (not only the final answer).
+    // Interim progress notes: a brief spoken line per step with the agent's
+    // narration between tool calls, so the user hears the steps advancing
+    // (not only the final answer). The note language is detected from the
+    // narration text itself (like the final summary).
     interimSpeak: (env.ADA_INTERIM_SPEAK ?? "1") !== "0",
     interimIntervalMs: (Number.parseInt(env.ADA_INTERIM_INTERVAL ?? "10", 10) || 10) * 1000,
-    sttLang: env.ADA_STT_LANG ?? "es", // language hint for the interim notes
     backend: env.ADA_TTS_BACKEND || "auto",
     dryRun: env.ADA_VOICE_DRY_RUN === "1",
   }
-}
-
-// Interim note language: the configured STT language when it is a concrete
-// code (the user's spoken language); otherwise Spanish (speak.sh fallback).
-function interimLang(cfg) {
-  const l = (cfg.sttLang || "").trim().toLowerCase().split("-")[0].split("_")[0]
-  return ["es", "en", "fr", "de", "it", "pt", "ca"].includes(l) ? l : "es"
 }
 
 // ---------------------------------------------------------------------------
@@ -186,9 +184,9 @@ const G = (globalThis.__adaVoiceState ??= {
   summary: null,    // spoken-summary.py child in progress (cut on a new answer)
   interim: null,    // { sh } of an interim progress note in progress
   reads: new Map(), // turn key → timestamp of the last read
-  interimNoted: new Map(), // session:callID → timestamp (dedup across subscriptions)
+  interimNoted: new Map(), // session:textKey → timestamp (dedup across subscriptions)
   lastInterim: new Map(), // sessionID → timestamp of the last interim note (throttle)
-  toolNames: new Map(), // callID → tool name (input.started has it; called does not)
+  interimPending: new Map(), // sessionID → { text, key, timer } of a queued narration note
   speakToken: 0,    // token of the playback marked in voice-busy.json
 })
 // Repairs preexisting state: an earlier version of the plugin (without a
@@ -203,10 +201,11 @@ if (typeof G.speakToken !== "number" || !Number.isFinite(G.speakToken)) {
 // a stale object without them (undefined.has would throw).
 if (!(G.interimNoted instanceof Map)) G.interimNoted = new Map()
 if (!(G.lastInterim instanceof Map)) G.lastInterim = new Map()
-if (!(G.toolNames instanceof Map)) G.toolNames = new Map()
+if (!(G.interimPending instanceof Map)) G.interimPending = new Map()
 
 const READ_DEDUP_MS = 10_000 // window: a repeated identical read → ignored
-const INTERIM_DEDUP_MS = 60_000 // window: the same tool call → one interim note
+const INTERIM_DEDUP_MS = 60_000 // window: the same narration text → one interim note
+const INTERIM_DELAY_MS = 4_000 // quiet stream this long → speak the pending note
 
 // Playback flag: the TUI part (voice loop) uses it to know while it is
 // speaking and not listen again until it finishes (prevents the microphone
@@ -434,15 +433,16 @@ function speak(text, cfg, token) {
 }
 
 // ---------------------------------------------------------------------------
-// Interim progress notes: a brief spoken line as each tool/step starts, so the
-// user hears the steps advancing during a long turn (not only the final
-// answer). These do NOT mark the busy flag: they happen mid-turn, while the
-// TUI voice loop is in waitTurnComplete (not recording), so the microphone
-// cannot capture them. A new note cuts the previous one; the final answer
-// (handleTurn → killCurrent → cutInterim) takes over at turn end.
+// Interim progress notes: a brief spoken line per step with the agent's own
+// narration between tool calls, so the user hears the steps advancing during a
+// long turn (not only the final answer). These do NOT mark the busy flag: they
+// happen mid-turn, while the TUI voice loop is in waitTurnComplete (not
+// recording), so the microphone cannot capture them. A new note cuts the
+// previous one; the final answer (handleTurn → killCurrent → cutInterim) takes
+// over at turn end.
 // ---------------------------------------------------------------------------
 
-// true if this tool call (session+callID) was already noted within INTERIM_DEDUP_MS
+// true if this narration text (session+key) was already noted within INTERIM_DEDUP_MS
 // (the service runs setup() once per location → N subscriptions to the same event).
 function interimNoted(key) {
   const now = Date.now()
@@ -482,14 +482,13 @@ function speakInterim(text, lang, cfg) {
   })
 }
 
-// Asks scripts/interim-note.py for the note phrase + language, then speaks it.
-// cmd (shell commands) makes the note describe WHAT runs ("Checking the
-// repository…"); the generator may return an empty note (e.g. speak.sh
-// commands: ada is already talking) → nothing is spoken.
-function spawnInterimNote(toolName, cmd, lang, cfg) {
+// Asks scripts/interim-note.py for the spoken note + language of one step's
+// narration text, then speaks it. The generator trims the text to a couple of
+// sentences (markdown stripped) and detects the language from it; an empty
+// note (nothing worth speaking) → nothing is spoken.
+function spawnInterimNote(text, cfg) {
   const notePy = join(ADA_HOME, "scripts", "interim-note.py")
-  const args = [notePy, "--tool", toolName || "", "--lang", lang]
-  if (cmd) args.push("--cmd", cmd)
+  const args = [notePy, "--text", text, "--lang", "auto"]
   let child
   try {
     child = spawn("python3", args, {
@@ -507,41 +506,89 @@ function spawnInterimNote(toolName, cmd, lang, cfg) {
     try {
       const data = JSON.parse(out)
       const note = (data.note || "").trim()
-      if (note) speakInterim(note, data.lang || lang, cfg)
+      if (note) speakInterim(note, data.lang || "es", cfg)
     } catch {
       /* malformed → skip the note */
     }
   })
 }
 
-// Handles a session.tool.called event (the tool is STARTING and its input is
-// known): speaks a brief progress note describing what the agent runs, gated +
-// throttled to avoid noise. input is the tool input object ({command} for
-// shell tools; other shapes are accepted defensively).
-function handleInterimTool(ctx, sessionID, toolName, callID, input) {
-  const cfg = buildCfg(readEnvFile(join(ADA_HOME, ".env")))
+// Queues one step's narration text (session.text.ended) as a pending interim
+// note. The stream alone cannot tell the final text from an intermediate one,
+// so the note is only spoken when the turn is confirmed to continue:
+// flushInterimPending() on session.tool.called (execution start), a NEW text
+// part, or the INTERIM_DELAY_MS backstop timer (quiet stream = a long tool is
+// running, exactly when the user wants to hear it). The last text is
+// discarded at turn end (cancelInterimPending on session.execution.succeeded:
+// the final summary read covers it).
+function queueInterimText(sessionID, text, key, cfg) {
   if (!cfg.interimSpeak || !cfg.autoSpeak) return
   // Only the focused (active) session, and never on top of the final answer.
   const focused = focusedSessionID()
   if (!focused || focused !== sessionID) return
   if (G.current || G.summary) return
-  const cmd = typeof input?.command === "string" ? input.command : ""
-  // A command that makes ada speak itself (tts-speak skill): no note (she is
-  // already talking through it). Checked BEFORE the throttle so a skip does
-  // not consume the interval.
-  if (/speak\.sh/.test(cmd)) return
-  // One note per tool call (dedup across the N subscriptions) ...
-  if (interimNoted(`${sessionID}:${callID || toolName || "note"}`)) return
-  // ... and at most one per interval per session (throttle).
+  const t = (text || "").trim()
+  if (!t) return
+  const prev = G.interimPending.get(sessionID)
+  if (prev && prev.text === t) return // same narration already queued (N subscriptions)
+  if (prev) {
+    // A new narration confirms the previous pending note was intermediate:
+    // speak it now, then queue this one.
+    clearTimeout(prev.timer)
+    G.interimPending.delete(sessionID)
+    speakPendingEntry(sessionID, prev, cfg)
+  }
+  const entry = { text: t, key: key || "", timer: null }
+  entry.timer = setTimeout(() => {
+    // Backstop: the stream went quiet (long tool running) → speak the note.
+    const p = G.interimPending.get(sessionID)
+    if (p !== entry) return
+    G.interimPending.delete(sessionID)
+    speakPendingEntry(sessionID, p, cfg)
+  }, INTERIM_DELAY_MS)
+  G.interimPending.set(sessionID, entry)
+}
+
+// Speaks one pending narration note (gates + dedup + throttle). The caller
+// takes the entry out of G.interimPending first (clearing its timer).
+function speakPendingEntry(sessionID, entry, cfg) {
+  if (!entry) return
+  if (!cfg.interimSpeak || !cfg.autoSpeak) return
+  const focused = focusedSessionID()
+  if (!focused || focused !== sessionID) return
+  if (G.current || G.summary) return // the final answer takes over
+  // One note per narration text (dedup across the N subscriptions).
+  if (entry.key && interimNoted(`${sessionID}:${entry.key}`)) return
+  // ... and at most one per interval per session (throttle). A throttled note
+  // is dropped, never queued up.
   const now = Date.now()
   if (now - (G.lastInterim.get(sessionID) || 0) < cfg.interimIntervalMs) return
   G.lastInterim.set(sessionID, now)
   if (cfg.dryRun) {
-    log(`[DRY-RUN] interim note for ${sessionID} (tool: ${toolName || "?"})`)
+    log(`[DRY-RUN] interim note for ${sessionID}`)
     return
   }
-  log(`interim note for session ${sessionID} (tool: ${toolName || "?"})`)
-  spawnInterimNote(toolName, cmd, interimLang(cfg), cfg)
+  log(`interim note for session ${sessionID}`)
+  spawnInterimNote(entry.text, cfg)
+}
+
+// Flush trigger of session.tool.called (execution start): the previous text
+// was intermediate narration → take the pending note and speak it.
+function flushInterimPending(sessionID, cfg) {
+  const entry = G.interimPending.get(sessionID)
+  if (!entry) return
+  G.interimPending.delete(sessionID)
+  clearTimeout(entry.timer)
+  speakPendingEntry(sessionID, entry, cfg)
+}
+
+// Discards the pending note of a session (turn ended: the final answer takes
+// over; or plugin unload).
+function cancelInterimPending(sessionID) {
+  const p = G.interimPending.get(sessionID)
+  if (!p) return
+  G.interimPending.delete(sessionID)
+  clearTimeout(p.timer)
 }
 
 // ---------------------------------------------------------------------------
@@ -604,8 +651,8 @@ export default Plugin.define({
         for await (const event of ctx.event.subscribe({
           types: [
             "session.execution.succeeded",
-            "session.tool.input.started",
             "session.tool.called",
+            "session.text.ended",
           ],
           signal: controller.signal,
         })) {
@@ -614,37 +661,33 @@ export default Plugin.define({
           const d = event.data ?? event.properties ?? event.payload ?? {}
           const sessionID = d.sessionID ?? event.sessionID
           if (!sessionID) continue
-          if (event.type === "session.tool.input.started") {
-            // This event carries the tool NAME but not yet the input, so we
-            // only remember the name (callID → name) for the `called` event,
-            // which fires a moment later WITH the parsed input.
-            const id = d.id || d.callID
-            if (id && d.name) {
-              G.toolNames.set(id, d.name)
-              if (G.toolNames.size > 200) {
-                // cap the map: drop the oldest entries (Map is insertion-ordered)
-                for (const k of G.toolNames.keys()) {
-                  if (G.toolNames.size <= 100) break
-                  G.toolNames.delete(k)
-                }
-              }
+          if (event.type === "session.text.ended") {
+            // A step's narration text is complete (wire shape verified on
+            // v2.4.4: {assistantMessageID, ordinal, sessionID, text}): queue
+            // it as a pending interim note (gated + throttled inside).
+            const key = `${d.assistantMessageID || ""}:${d.ordinal ?? ""}`
+            try {
+              queueInterimText(sessionID, d.text, key, buildCfg(readEnvFile(join(ADA_HOME, ".env"))))
+            } catch (e) {
+              log(`error queueing interim note: ${e?.message ?? e}`)
             }
           } else if (event.type === "session.tool.called") {
-            // The tool is starting and its input is known: speak a brief note
-            // describing what runs (gated + throttled inside; never breaks it).
-            const id = d.id || d.callID || ""
-            let toolName = G.toolNames.get(id) || ""
-            if (!toolName && d.input && typeof d.input.command === "string") {
-              toolName = "shell" // infer from the input shape as a fallback
-            }
+            // The tool is STARTING: any pending narration was intermediate →
+            // speak the note now (gated + throttled inside; never breaks it).
             try {
-              handleInterimTool(ctx, sessionID, toolName, id, d.input)
+              flushInterimPending(
+                sessionID,
+                buildCfg(readEnvFile(join(ADA_HOME, ".env"))),
+              )
             } catch (e) {
-              log(`error in interim note: ${e?.message ?? e}`)
+              log(`error flushing interim note: ${e?.message ?? e}`)
             }
           } else {
-            // Turn ended: clear this session's interim throttle so the next
-            // turn can speak its first note immediately.
+            // Turn ended: the last text is the final answer (the summary read
+            // covers it) → drop any pending note, and clear this session's
+            // interim throttle so the next turn can speak its first note
+            // immediately.
+            cancelInterimPending(sessionID)
             G.lastInterim.delete(sessionID)
             handleTurn(ctx, sessionID).catch((e) =>
               log(`error processing the turn: ${e?.message ?? e}`),
@@ -659,6 +702,8 @@ export default Plugin.define({
     return () => {
       controller.abort()
       killCurrent()
+      // Drop any pending interim note (its timer must not fire after unload).
+      for (const sid of [...G.interimPending.keys()]) cancelInterimPending(sid)
       // Invalidate any handleTurn in flight (e.g. awaiting a summary): its
       // token becomes stale and it will skip speaking. Clear the busy flag.
       G.speakToken += 1
