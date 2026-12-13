@@ -59,6 +59,8 @@ fi
 : "${ADA_SAVE_AUDIO:=0}"               # 1 = saves every capture in .ada/capturas/ (STT debugging)
 : "${ADA_MAX_SPEAK:=1200}"             # max characters read aloud
 : "${ADA_SPEAK_SUMMARY:=1}"            # 1 = summarize the reply with the model before reading it aloud
+: "${ADA_INTERIM_SPEAK:=1}"            # 1 = brief voice feedback during intermediate steps (not only the final reply)
+: "${ADA_INTERIM_INTERVAL:=10}"        # min seconds between two interim notes (throttle)
 : "${ADA_TTS_BACKEND:=auto}"           # auto|edge|piper|espeak (tts-speak skill)
 : "${ADA_AUTO:=1}"                     # 1 → opencode run --auto (approves tools without asking)
 : "${ADA_TITLE:=Ada (voz)}"            # title of the created session
@@ -268,7 +270,25 @@ oc_reply() {  # $1: text → agent reply on stdout; exit 1 on error
   [ -n "$sid" ] && args+=( -s "$sid" )
 
   rc=0
-  ( cd "$ADA_PROJECT_DIR" && opencode run "${args[@]}" "$text" ) >"$out" 2>"$errf" || rc=$?
+  if [ "$ADA_INTERIM_SPEAK" = "1" ]; then
+    # Stream the JSONL live: tee copies it to the file (for the final parse)
+    # and the interim watcher speaks a brief progress note as each tool runs
+    # (ADA_INTERIM_SPEAK). The watcher never writes to stdout (the reply stays
+    # clean) and always drains stdin (so the file is always complete). The
+    # mic is idle during a turn in voice mode, so the notes are not captured.
+    # errexit/pipefail are lifted to read opencode's rc from PIPESTATUS.
+    set +e
+    set +o pipefail
+    ( cd "$ADA_PROJECT_DIR" && opencode run "${args[@]}" "$text" ) 2>"$errf" |
+      tee "$out" |
+      python3 "$ADA_HOME/scripts/oc-interim.py" \
+        --transcript "$text" --backend "$ADA_TTS_BACKEND" --interval "$ADA_INTERIM_INTERVAL"
+    rc=${PIPESTATUS[0]}
+    set -o pipefail
+    set -e
+  else
+    ( cd "$ADA_PROJECT_DIR" && opencode run "${args[@]}" "$text" ) >"$out" 2>"$errf" || rc=$?
+  fi
 
   if python3 "$ADA_HOME/scripts/oc-parse.py" "$out" "$SESSION_FILE"; then
     rm -f "$out" "$errf"

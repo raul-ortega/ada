@@ -8,6 +8,12 @@
 // <ADA_HOME>/scripts/speakable.py (strips markdown and trims) →
 // <ADA_HOME>/skill/tts-speak/scripts/speak.sh (edge-tts Ximena → piper → espeak).
 //
+// While the turn runs (session.tool.input.started events), it also speaks a
+// BRIEF interim progress note per tool/step ("Running a command…"), throttled
+// (ADA_INTERIM_INTERVAL) so the user hears the steps advancing — not only the
+// final answer. Disable with ADA_INTERIM_SPEAK=0. The note text comes from
+// <ADA_HOME>/scripts/interim-note.py (shared with the `ada` CLI watcher).
+//
 // ADA_HOME is the Ada project (source of scripts, .env and log): resolved
 // with ADA_VOICE_HOME if set; otherwise auto-detected via the plugin
 // symlink (~/.config/opencode/plugins/ada-voice → <repo>/plugin/ada-voice).
@@ -33,6 +39,9 @@
 //   ADA_MAX_SPEAK         max characters read (default 1200)
 //   ADA_SPEAK_SUMMARY     1 = summarize the reply with the model before
 //                         reading it (default 1; 0 = read the full reply)
+//   ADA_INTERIM_SPEAK     1 = brief spoken progress note as each tool/step
+//                         starts (default 1; 0 = only the final answer)
+//   ADA_INTERIM_INTERVAL  min seconds between two interim notes (default 10)
 //   ADA_TTS_BACKEND       auto|edge|piper|espeak (default auto)
 //   ADA_VOICE_DRY_RUN     1 = don't play; log what would be read
 //
@@ -142,9 +151,21 @@ function buildCfg(env) {
     maxSpeak: Number.parseInt(env.ADA_MAX_SPEAK ?? "1200", 10) || 1200,
     summarize: (env.ADA_SPEAK_SUMMARY ?? "1") !== "0",
     modelRef: resolveModelRef(env),
+    // Interim progress notes: a brief spoken line as each tool/step starts, so
+    // the user hears the steps advancing (not only the final answer).
+    interimSpeak: (env.ADA_INTERIM_SPEAK ?? "1") !== "0",
+    interimIntervalMs: (Number.parseInt(env.ADA_INTERIM_INTERVAL ?? "10", 10) || 10) * 1000,
+    sttLang: env.ADA_STT_LANG ?? "es", // language hint for the interim notes
     backend: env.ADA_TTS_BACKEND || "auto",
     dryRun: env.ADA_VOICE_DRY_RUN === "1",
   }
+}
+
+// Interim note language: the configured STT language when it is a concrete
+// code (the user's spoken language); otherwise Spanish (speak.sh fallback).
+function interimLang(cfg) {
+  const l = (cfg.sttLang || "").trim().toLowerCase().split("-")[0].split("_")[0]
+  return ["es", "en", "fr", "de", "it", "pt", "ca"].includes(l) ? l : "es"
 }
 
 // ---------------------------------------------------------------------------
@@ -160,7 +181,10 @@ function buildCfg(env) {
 const G = (globalThis.__adaVoiceState ??= {
   current: null,    // { py, sh } of the playback in progress
   summary: null,    // spoken-summary.py child in progress (cut on a new answer)
+  interim: null,    // { sh } of an interim progress note in progress
   reads: new Map(), // turn key → timestamp of the last read
+  interimNoted: new Map(), // session:callID → timestamp (dedup across subscriptions)
+  lastInterim: new Map(), // sessionID → timestamp of the last interim note (throttle)
   speakToken: 0,    // token of the playback marked in voice-busy.json
 })
 // Repairs preexisting state: an earlier version of the plugin (without a
@@ -171,8 +195,13 @@ const G = (globalThis.__adaVoiceState ??= {
 if (typeof G.speakToken !== "number" || !Number.isFinite(G.speakToken)) {
   G.speakToken = 0
 }
+// Same repair for the interim state: a daemon that predates these fields has
+// a stale object without them (undefined.has would throw).
+if (!(G.interimNoted instanceof Map)) G.interimNoted = new Map()
+if (!(G.lastInterim instanceof Map)) G.lastInterim = new Map()
 
 const READ_DEDUP_MS = 10_000 // window: a repeated identical read → ignored
+const INTERIM_DEDUP_MS = 60_000 // window: the same tool call → one interim note
 
 // Playback flag: the TUI part (voice loop) uses it to know while it is
 // speaking and not listen again until it finishes (prevents the microphone
@@ -229,6 +258,18 @@ function killTree(child) {
   t.unref?.()
 }
 
+// Cuts an interim progress note in progress (a new answer, a new note or the
+// plugin unload supersedes it). Interim notes do NOT mark the busy flag (they
+// happen mid-turn, while the TUI voice loop is not recording), so cutting them
+// is just killing the speak.sh process group.
+function cutInterim() {
+  const h = G.interim
+  if (!h) return
+  G.interim = null
+  h.killed = true // intentional cut: not a failure
+  killTree(h.sh)
+}
+
 function killCurrent() {
   const h = G.current
   if (h) {
@@ -251,6 +292,7 @@ function killCurrent() {
       /* already dead */
     }
   }
+  cutInterim() // the final answer takes over: cut any interim note
 }
 
 // true if this turn (session+message) was already read within READ_DEDUP_MS.
@@ -373,6 +415,105 @@ function speak(text, cfg, token) {
 }
 
 // ---------------------------------------------------------------------------
+// Interim progress notes: a brief spoken line as each tool/step starts, so the
+// user hears the steps advancing during a long turn (not only the final
+// answer). These do NOT mark the busy flag: they happen mid-turn, while the
+// TUI voice loop is in waitTurnComplete (not recording), so the microphone
+// cannot capture them. A new note cuts the previous one; the final answer
+// (handleTurn → killCurrent → cutInterim) takes over at turn end.
+// ---------------------------------------------------------------------------
+
+// true if this tool call (session+callID) was already noted within INTERIM_DEDUP_MS
+// (the service runs setup() once per location → N subscriptions to the same event).
+function interimNoted(key) {
+  const now = Date.now()
+  for (const [k, t] of G.interimNoted) {
+    if (now - t > INTERIM_DEDUP_MS) G.interimNoted.delete(k)
+  }
+  if (G.interimNoted.has(key)) return true
+  G.interimNoted.set(key, now)
+  return false
+}
+
+// Plays one interim note through speak.sh with an explicit --lang (a 2-3 word
+// note has too few function words for speak.sh to detect the language itself).
+function speakInterim(text, lang, cfg) {
+  cutInterim() // a new note supersedes the previous one
+  const speakSh = join(ADA_HOME, "skill", "tts-speak", "scripts", "speak.sh")
+  let sh
+  try {
+    sh = spawn(speakSh, ["--backend", cfg.backend, "--lang", lang], {
+      stdio: ["pipe", "ignore", "ignore"],
+      detached: true, // own group: cutInterim() kills speak.sh + the player
+    })
+  } catch (e) {
+    log(`cannot run speak.sh (interim): ${e.message}`)
+    return
+  }
+  const handle = { sh }
+  G.interim = handle
+  sh.stdin.on("error", () => {}) // speak.sh may close early
+  sh.stdin.write(text)
+  sh.stdin.end()
+  sh.on("exit", () => {
+    if (G.interim === handle) G.interim = null
+  })
+  sh.on("error", () => {
+    if (G.interim === handle) G.interim = null
+  })
+}
+
+// Asks scripts/interim-note.py for the note phrase + language, then speaks it.
+function spawnInterimNote(toolName, lang, cfg) {
+  const notePy = join(ADA_HOME, "scripts", "interim-note.py")
+  let child
+  try {
+    child = spawn("python3", [notePy, "--tool", toolName || "", "--lang", lang], {
+      stdio: ["ignore", "pipe", "ignore"],
+    })
+  } catch {
+    return // cannot spawn → skip this note (never break the turn)
+  }
+  let out = ""
+  child.stdout.on("data", (d) => {
+    out += d
+  })
+  child.on("error", () => {})
+  child.on("close", () => {
+    try {
+      const data = JSON.parse(out)
+      const note = (data.note || "").trim()
+      if (note) speakInterim(note, data.lang || lang, cfg)
+    } catch {
+      /* malformed → skip the note */
+    }
+  })
+}
+
+// Handles a session.tool.input.started event: speaks a brief progress note for
+// the tool the agent just started, gated + throttled to avoid noise.
+function handleInterimTool(ctx, sessionID, toolName, callID) {
+  const cfg = buildCfg(readEnvFile(join(ADA_HOME, ".env")))
+  if (!cfg.interimSpeak || !cfg.autoSpeak) return
+  // Only the focused (active) session, and never on top of the final answer.
+  const focused = focusedSessionID()
+  if (!focused || focused !== sessionID) return
+  if (G.current || G.summary) return
+  // One note per tool call (dedup across the N subscriptions) ...
+  if (interimNoted(`${sessionID}:${callID || toolName || "note"}`)) return
+  // ... and at most one per interval per session (throttle).
+  const now = Date.now()
+  if (now - (G.lastInterim.get(sessionID) || 0) < cfg.interimIntervalMs) return
+  G.lastInterim.set(sessionID, now)
+  if (cfg.dryRun) {
+    log(`[DRY-RUN] interim note for ${sessionID} (tool: ${toolName || "?"})`)
+    return
+  }
+  log(`interim note for session ${sessionID} (tool: ${toolName || "?"})`)
+  spawnInterimNote(toolName, interimLang(cfg), cfg)
+}
+
+// ---------------------------------------------------------------------------
 // Defensive extraction of the last assistant text
 // ---------------------------------------------------------------------------
 
@@ -430,20 +571,30 @@ export default Plugin.define({
     void (async () => {
       try {
         for await (const event of ctx.event.subscribe({
-          types: ["session.execution.succeeded"],
+          types: ["session.execution.succeeded", "session.tool.input.started"],
           signal: controller.signal,
         })) {
           // The payload comes in event.data in v2.4.4; other shapes are
           // accepted in case it changes in future versions.
-          const sessionID =
-            event.data?.sessionID ??
-            event.properties?.sessionID ??
-            event.payload?.sessionID ??
-            event.sessionID
+          const d = event.data ?? event.properties ?? event.payload ?? {}
+          const sessionID = d.sessionID ?? event.sessionID
           if (!sessionID) continue
-          handleTurn(ctx, sessionID).catch((e) =>
-            log(`error processing the turn: ${e?.message ?? e}`),
-          )
+          if (event.type === "session.tool.input.started") {
+            // Interim progress note: brief spoken line for the tool the agent
+            // just started (gated + throttled inside; never breaks the turn).
+            try {
+              handleInterimTool(ctx, sessionID, d.name || "", d.id || "")
+            } catch (e) {
+              log(`error in interim note: ${e?.message ?? e}`)
+            }
+          } else {
+            // Turn ended: clear this session's interim throttle so the next
+            // turn can speak its first note immediately.
+            G.lastInterim.delete(sessionID)
+            handleTurn(ctx, sessionID).catch((e) =>
+              log(`error processing the turn: ${e?.message ?? e}`),
+            )
+          }
         }
       } catch (e) {
         log(`event subscription error: ${e?.message ?? e}`)
