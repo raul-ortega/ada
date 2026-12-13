@@ -61,13 +61,15 @@ fi
 : "${ADA_SPEAK_SUMMARY:=1}"            # 1 = summarize the reply with the model before reading it aloud
 : "${ADA_INTERIM_SPEAK:=1}"            # 1 = voice feedback per step with the agent's narration (not only the final reply)
 : "${ADA_INTERIM_INTERVAL:=10}"        # min seconds between two interim notes (throttle)
+: "${ADA_INTERIM_MODEL_WAIT:=10}"      # seconds to wait for a note's model summary before the local fallback
+: "${ADA_VOICE_LANG:=}"                # force the spoken language (es|en|fr|de|it|pt|ca); empty = detect from the text
 : "${ADA_TTS_BACKEND:=auto}"           # auto|edge|piper|espeak (tts-speak skill)
 : "${ADA_AUTO:=1}"                     # 1 → opencode run --auto (approves tools without asking)
 : "${ADA_TITLE:=Ada (voz)}"            # title of the created session
 : "${ADA_OPEN_TUI:=1}"                 # 1 → when CREATING a new session, open it in a terminal/tab (opencode -s)
 : "${ADA_PROJECT_DIR:=$ADA_HOME}"      # project directory where the session lives
 
-export ADA_STT_MODEL ADA_STT_LANG
+export ADA_STT_MODEL ADA_STT_LANG ADA_VOICE_LANG ADA_INTERIM_MODEL_WAIT
 
 SPEAK_PID=""
 
@@ -284,7 +286,9 @@ oc_reply() {  # $1: text → agent reply on stdout; exit 1 on error
     ( cd "$ADA_PROJECT_DIR" && opencode run "${args[@]}" "$text" ) 2>"$errf" |
       tee "$out" |
       python3 "$ADA_HOME/scripts/oc-interim.py" \
-        --transcript "$text" --backend "$ADA_TTS_BACKEND" --interval "$ADA_INTERIM_INTERVAL"
+        --transcript "$text" --backend "$ADA_TTS_BACKEND" --interval "$ADA_INTERIM_INTERVAL" \
+        --model "$(resolve_model_ref)" --voice-lang "$ADA_VOICE_LANG" \
+        --model-wait "$ADA_INTERIM_MODEL_WAIT"
     rc=${PIPESTATUS[0]}
     set -o pipefail
     set -e
@@ -306,20 +310,23 @@ oc_reply() {  # $1: text → agent reply on stdout; exit 1 on error
 }
 
 speak_reply() {  # $1: reply → (optional) model summary → speakable text → speak.sh
-  local raw="$1" t summary
+  local raw="$1" t summary sargs spk_args
   if [ "$ADA_SPEAK_SUMMARY" = "1" ]; then
     # Summarize with the model (opencode run --archived → does not clutter the
     # session list). spoken-summary.py has a local fallback; if it fails or is
     # disabled we fall back to the raw reply.
-    summary="$(printf '%s' "$raw" | python3 "$ADA_HOME/scripts/spoken-summary.py" \
-      --model "$(resolve_model_ref)" --cwd "$ADA_HOME" 2>/dev/null || true)"
+    sargs=( --model "$(resolve_model_ref)" --cwd "$ADA_HOME" )
+    [ -n "$ADA_VOICE_LANG" ] && sargs+=( --lang "$ADA_VOICE_LANG" )
+    summary="$(printf '%s' "$raw" | python3 "$ADA_HOME/scripts/spoken-summary.py" "${sargs[@]}" 2>/dev/null || true)"
     [ -n "${summary//[[:space:]]/}" ] || summary="$raw"
     t="$(printf '%s' "$summary" | python3 "$ADA_HOME/scripts/speakable.py" --max "$ADA_MAX_SPEAK")"
   else
     t="$(printf '%s' "$raw" | python3 "$ADA_HOME/scripts/speakable.py" --max "$ADA_MAX_SPEAK")"
   fi
   [ -n "$t" ] || return 0
-  "$SPEAK_SH" --backend "$ADA_TTS_BACKEND" "$t"
+  spk_args=( --backend "$ADA_TTS_BACKEND" )
+  [ -n "$ADA_VOICE_LANG" ] && spk_args+=( --lang "$ADA_VOICE_LANG" )
+  "$SPEAK_SH" "${spk_args[@]}" "$t"
 }
 
 _on_int() {

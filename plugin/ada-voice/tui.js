@@ -30,7 +30,10 @@
 // CUTS the recording (and discards the audio) if ada starts speaking while
 // the mic is open, and the turn-end fallback ignores mid-turn speech marks.
 // This covers every sound source: the final-answer read, the interim
-// progress notes and the agent's own tts-speak calls.
+// progress notes and the agent's own tts-speak calls. As a second line of
+// defence, an ECHO GUARD never sends the same transcript twice within 2
+// minutes (an echo of her own voice would otherwise loop: capture → send →
+// answer → read → capture …).
 //
 // The server part (index.js) reads the answer aloud when the turn ends
 // (only the session with voice focus).
@@ -89,6 +92,16 @@ const BUSY_FILE = join(ADA_HOME, ".ada", "voice-busy.json")
 const POLL_MS = 3000 // polling of this TUI's active tab/session
 const TURN_TIMEOUT_MS = 300_000 // max waiting for a turn's answer (5 min)
 const SPEAK_TIMEOUT_MS = 180_000 // max waiting for the read to finish (3 min)
+const VERSION = "2026-12-13.2" // build stamp, logged on load (diagnose what runs)
+
+// Echo guard: the SAME transcript must never be sent twice within this
+// window. If the microphone ever captures my own voice (a read in progress,
+// speaker bleed), the transcription would be sent back and the agent would
+// answer its own message — which is then read, captured, sent … in a loop.
+// Short confirmations ("sí", "dale") are unaffected (< 15 chars).
+const ECHO_GUARD_MS = 120_000
+let lastSentNorm = ""
+let lastSentAt = 0
 
 let voiceMode = false // voice mode active in this TUI
 let waitSession = false // waiting for the user to enter a session
@@ -631,6 +644,19 @@ async function voiceLoop(context) {
           log("empty audio; still listening")
           continue // keep listening
         }
+        // Echo guard: the same transcript twice in a short window means the
+        // microphone captured my own voice being read aloud → do NOT send it
+        // back (that would loop: capture → send → answer → read → capture…).
+        const norm = text.toLowerCase().replace(/\s+/g, " ").trim()
+        if (
+          norm.length >= 15 &&
+          norm === lastSentNorm &&
+          Date.now() - lastSentAt < ECHO_GUARD_MS
+        ) {
+          log("duplicate transcript ignored (echo guard)")
+          toast("ada: I think I just heard myself — listening again…", "info")
+          continue
+        }
         log(`transcribed ${text.length} chars for ${sessionID}`)
 
         // 3) Send to the current session; the server part will read the answer.
@@ -642,6 +668,8 @@ async function voiceLoop(context) {
         }
         writeFocus(sessionID, "ada")
         ensureAutoSpeak()
+        lastSentNorm = norm
+        lastSentAt = Date.now()
         const preview = text.length > 80 ? `${text.slice(0, 80)}…` : text
         toast(`🎙 «${preview}»`, "success")
 
@@ -675,7 +703,7 @@ async function voiceLoop(context) {
 export default Plugin.define({
   id: "ada-voice.tui",
   setup(context) {
-    log(`loaded (ada: ${ADA_HOME})`)
+    log(`loaded (v${VERSION}; ada: ${ADA_HOME})`)
     // Runtime API fingerprint (the local SDK differs from the runtime):
     // log the available shape to debug context usage.
     try {

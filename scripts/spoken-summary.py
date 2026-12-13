@@ -15,10 +15,16 @@ Options:
                   uses the default model from its config.
   --cwd DIR       directory to run opencode from (default: the ada project
                   root, i.e. the parent of this script's directory).
+  --style final|interim
+                  final (default) = short summary of the reply; interim = ONE
+                  short progress note (no paths/code) spoken while the agent
+                  works — used by the interim progress voice.
+  --lang CODE     force the spoken language (es|en|fr|de|it|pt|ca). Empty
+                  (default) = keep the language of the text.
   --min-chars N   replies at or below this length are NOT summarized
-                  (default 240).
+                  (default: 240 final, 0 interim).
   --max-chars N   soft cap for the summary; longer summaries are trimmed at a
-                  sentence boundary (default 400).
+                  sentence boundary (default: 400 final, 140 interim).
   --timeout N     seconds allowed for the model call (default 45).
 
 Environment:
@@ -31,16 +37,68 @@ import re
 import subprocess
 import sys
 
-# Instruction for the model. It must keep the language of the reply so the TTS
-# picks the matching voice, and stay short and plain (no markdown/preamble).
+# Instruction for the FINAL summary. It must keep the language of the reply
+# (unless --lang forces one) so the TTS picks the matching voice, and stay
+# short and plain (no markdown/preamble).
 _SUMMARY_INSTRUCTION = (
     "The following is an assistant reply that will be read aloud by a "
     "text-to-speech voice. Rewrite it as a short spoken summary: one or two "
-    "natural sentences, in the SAME language as the reply, conveying the key "
+    "natural sentences, {lang}, conveying the key "
     "point and any essential result or answer. Do not use markdown, code, "
     "lists, quotes, emojis, or a preamble such as \"Summary:\". Output ONLY "
     "the summary text.\n\nReply:\n"
 )
+
+# Instruction for INTERIM progress notes (spoken WHILE the agent works): one
+# short sentence describing the action in plain words — no paths/code (the
+# voice would read "/tmp/x" as "slash tmp x").
+_INTERIM_INSTRUCTION = (
+    "The following is a progress narration written by an AI assistant while "
+    "it works. Rewrite it as ONE short spoken sentence (a progress note) that "
+    "a text-to-speech voice will read aloud{lang}: say what is being done or "
+    "what just finished, in plain words, keeping only the essential technical "
+    "terms. Do NOT include file paths, filenames, URLs, code or command "
+    "syntax — describe the action, not the plumbing (for example: \"Opening "
+    "the port, injecting phases 1 and 2 and reading the TG records.\"). At "
+    "most 15 words. No markdown, no preamble. Output ONLY the note.\n\n"
+    "Narration:\n"
+)
+
+_LANG_NAMES = {
+    "es": "Spanish", "en": "English", "fr": "French", "de": "German",
+    "it": "Italian", "pt": "Portuguese", "ca": "Catalan",
+}
+
+
+def _build_instruction(style: str, lang: str) -> str:
+    """The model instruction for the requested style, with the language fixed."""
+    name = _LANG_NAMES.get(lang)
+    if style == "interim":
+        lang_txt = f", in {name}" if name else ", in the SAME language as the narration"
+        return _INTERIM_INSTRUCTION.format(lang=lang_txt)
+    lang_txt = f"in {name}" if name else "in the SAME language as the reply"
+    return _SUMMARY_INSTRUCTION.format(lang=lang_txt)
+
+
+# Unspeakable tokens for interim notes: URLs, path-like tokens and files with
+# an extension — the voice would read them letter by letter ("slash tmp x").
+_URL_RE = re.compile(r"(?:https?|ftp)://\S+")
+# Path-like: "a/b", "/abs/path", "./rel", "~/home", "C:\win" — both sides at
+# least 2 chars so everyday "y/o" or "1/2" survive.
+_PATH_RE = re.compile(
+    r"(?:[A-Za-z]:[\\/]\S+|(?:~/|\./|/|\.\./)?[\w.\-+]{2,}/[\w.\-+/]*)"
+)
+_EXT_RE = re.compile(
+    r"(?<![\w])(?:[\w.\-+/]{1,60})?\.(?:py|sh|bash|zsh|js|jsx|ts|tsx|json|jsonl|md|txt|log|ya?ml|toml|ini|cfg|conf|onnx|wav|mp3|raw|err|out|csv|tmp)\b"
+)
+
+
+def _strip_unspeakable(t: str) -> str:
+    """Remove URLs, paths and file names so the note stays speakable."""
+    t = _URL_RE.sub(" ", t)
+    t = _PATH_RE.sub(" ", t)
+    t = _EXT_RE.sub(" ", t)
+    return re.sub(r"\s+", " ", t).strip()
 
 
 def _ada_home() -> str:
@@ -102,12 +160,13 @@ def parse_opencode_text(jsonl_text: str) -> str:
     return "".join(last_step_texts).strip()
 
 
-def model_summary(reply: str, model: str, cwd: str, timeout: int) -> str:
+def model_summary(reply: str, model: str, cwd: str, timeout: int,
+                  instruction: str) -> str:
     """Ask the model for the spoken summary via `opencode run --archived`."""
     cmd = ["opencode", "run", "--archived", "--format", "json"]
     if model:
         cmd += ["-m", model]
-    cmd.append(_SUMMARY_INSTRUCTION + reply)
+    cmd.append(instruction + reply)
     proc = subprocess.run(
         cmd, cwd=cwd, capture_output=True, text=True, timeout=timeout,
     )
@@ -120,10 +179,24 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", default="", help="model ref (provider/model)")
     ap.add_argument("--cwd", default="", help="dir to run opencode from")
-    ap.add_argument("--min-chars", type=int, default=240)
-    ap.add_argument("--max-chars", type=int, default=400)
+    ap.add_argument("--style", choices=["final", "interim"], default="final",
+                    help="final = summary of the reply; interim = one short "
+                         "progress note spoken while the agent works")
+    ap.add_argument("--lang", default="",
+                    help="force the language (es|en|fr|de|it|pt|ca); empty = "
+                         "keep the language of the text")
+    ap.add_argument("--min-chars", type=int, default=-1,
+                    help="replies at or below this length are NOT summarized "
+                         "(default: 240 final, 0 interim)")
+    ap.add_argument("--max-chars", type=int, default=-1,
+                    help="soft cap (default: 400 final, 140 interim)")
     ap.add_argument("--timeout", type=int, default=45)
     args = ap.parse_args()
+    interim = args.style == "interim"
+    min_chars = (0 if interim else 240) if args.min_chars < 0 else args.min_chars
+    max_chars = (140 if interim else 400) if args.max_chars < 0 else args.max_chars
+    lang = (args.lang or "").strip().lower()[:2]
+    instruction = _build_instruction(args.style, lang)
 
     reply = sys.stdin.read()
     text = _clean(reply)
@@ -134,7 +207,7 @@ def main() -> int:
         return 0
 
     # Short reply → already concise, no model call.
-    if len(text) <= args.min_chars:
+    if len(text) <= min_chars:
         sys.stdout.write(text)
         return 0
 
@@ -142,19 +215,23 @@ def main() -> int:
     summary = ""
     err = ""
     try:
-        summary = model_summary(text, args.model, cwd, args.timeout)
+        summary = model_summary(text, args.model, cwd, args.timeout, instruction)
     except (subprocess.TimeoutExpired, OSError, RuntimeError) as exc:
         err = str(exc)
     except Exception as exc:  # never let the voice pipeline die
         err = str(exc)
 
     if not summary:
-        summary = heuristic_summary(text, args.max_chars)
+        summary = heuristic_summary(text, max_chars)
         if err:
             print(f"spoken-summary: model summary failed ({err}); "
                   f"using local fallback", file=sys.stderr)
-    elif len(summary) > args.max_chars:
-        summary = heuristic_summary(summary, args.max_chars)
+    elif len(summary) > max_chars:
+        summary = heuristic_summary(summary, max_chars)
+    if interim and summary:
+        # Interim notes must stay speakable: no paths/code even if the model
+        # (or the local fallback) let one slip through.
+        summary = _strip_unspeakable(summary)
 
     if summary:
         sys.stdout.write(summary)

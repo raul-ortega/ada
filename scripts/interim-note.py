@@ -130,7 +130,12 @@ def detect_lang(text: str) -> str:
 # ---------------------------------------------------------------------------
 
 def _strip_markdown(t: str) -> str:
-    """Remove markdown syntax so what remains is plain speakable text."""
+    """Remove markdown syntax + unspeakable tokens (paths, URLs, file names).
+
+    The voice would read "/tmp/opencode/injection" letter by letter ("slash
+    tmp opencode …"), so path-like tokens and files with an extension are
+    dropped: what remains is plain speakable prose.
+    """
     t = re.sub(r"```.*?```", " ", t, flags=re.S)        # fenced code blocks
     t = re.sub(r"`([^`]*)`", r"\1", t)                   # inline code
     t = re.sub(r"!\[([^\]]*)\]\([^)]*\)", r"\1", t)      # images → alt text
@@ -141,6 +146,10 @@ def _strip_markdown(t: str) -> str:
     t = re.sub(r"^\s{0,3}\d+[.)]\s+", "", t, flags=re.M) # numbered lists
     t = re.sub(r"^\s{0,3}(-{3,}|\*{3,})\s*$", " ", t, flags=re.M)  # rules
     t = re.sub(r"\*\*|__|~~|\*", "", t)                  # bold / strike
+    # URLs and path-like tokens (both sides ≥ 2 chars so "y/o" or "1/2" survive).
+    t = re.sub(r"(?:https?|ftp)://\S+", " ", t)
+    t = re.sub(r"(?:[A-Za-z]:[\\/]\S+|(?:~/|\./|/|\.\./)?[\w.\-+]{2,}/[\w.\-+/]*)", " ", t)
+    t = re.sub(r"(?<![\w])(?:[\w.\-+/]{1,60})?\.(?:py|sh|bash|zsh|js|jsx|ts|tsx|json|jsonl|md|txt|log|ya?ml|toml|ini|cfg|conf|onnx|wav|mp3|raw|err|out|csv|tmp)\b", " ", t)
     t = re.sub(r"\s+", " ", t).strip()
     if len(t) >= 2 and t[0] == t[-1] and t[0] in "\"'“”‘’":
         t = t[1:-1].strip()
@@ -170,7 +179,7 @@ def trim_sentences(t: str, max_chars: int) -> str:
     return out
 
 
-def note_for_text(text: str, max_chars: int = 160) -> str:
+def note_for_text(text: str, max_chars: int = 120) -> str:
     """The spoken note for a step's narration ("" = say nothing)."""
     return trim_sentences(text or "", max_chars)
 

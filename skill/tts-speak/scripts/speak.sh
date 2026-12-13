@@ -52,7 +52,9 @@
 #   -h, --help                             this help
 #
 # Environment variables:
-#   TTS_LANG      default language (default: auto; overridden by --lang)
+#   TTS_LANG      default language (default: auto; overridden by --lang).
+#                 When auto and unset, ADA_VOICE_LANG from <ADA_ROOT>/.env
+#                 (the ada project) is used as the default language.
 #   TTS_VOICE_DIR   piper .onnx models directory
 #                   (default: ~/.local/share/piper-voices)
 #   TTS_EDGE_VOICE  default edge voice (overridden by --voice)
@@ -127,6 +129,19 @@ else
 fi
 FLAG_TOKEN=""          # our mark (negative PID: never equals the plugin counter)
 FLAG_TTL_MS="${TTS_FLAG_TTL:-15000}"   # stale after this long without heartbeat
+
+# Default language when neither --lang nor TTS_LANG is given: ADA_VOICE_LANG
+# from <ADA_ROOT>/.env — ada's configured voice language (e.g. to avoid
+# misdetecting Portuguese on short Spanish notes). An explicit --lang (or the
+# TTS_LANG env var) still wins.
+if [ "$lang" = "auto" ] && [ -n "$ADA_ROOT" ] && [ -f "$ADA_ROOT/.env" ]; then
+  _vl="$(sed -n 's/^[[:space:]]*ADA_VOICE_LANG=//p' "$ADA_ROOT/.env" | tail -1)"
+  _vl="$(printf '%s' "$_vl" | tr -d "\"'" | tr '[:upper:]' '[:lower:]')"
+  _vl="${_vl%%[!a-z]*}"          # keep only the leading letters (es-ES → es)
+  case "$_vl" in
+    es|en|fr|de|it|pt|ca) lang="$_vl" ;;
+  esac
+fi
 
 flag_now_ms() {
   local ns

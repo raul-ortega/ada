@@ -49,6 +49,13 @@
 //                         narration between tool calls (default 1;
 //                         0 = only the final answer)
 //   ADA_INTERIM_INTERVAL  min seconds between two interim notes (default 10)
+//   ADA_INTERIM_MODEL_WAIT  seconds to wait for a note's model summary
+//                         (spoken-summary.py --style interim) before the
+//                         local trim fallback (default 10)
+//   ADA_VOICE_LANG        force the spoken language (es|en|fr|de|it|pt|ca);
+//                         empty (default) = detect from the text. Applied to
+//                         interim notes, the final summary and speak.sh
+//                         (which also reads it from .env for its own calls)
 //   ADA_TTS_BACKEND       auto|edge|piper|espeak (default auto)
 //   ADA_VOICE_DRY_RUN     1 = don't play; log what would be read
 //
@@ -164,9 +171,21 @@ function buildCfg(env) {
     // narration text itself (like the final summary).
     interimSpeak: (env.ADA_INTERIM_SPEAK ?? "1") !== "0",
     interimIntervalMs: (Number.parseInt(env.ADA_INTERIM_INTERVAL ?? "10", 10) || 10) * 1000,
+    // How long to wait for the model summary of an interim note before the
+    // local fallback (the note is spoken while a tool runs, so a few seconds
+    // of wait are fine — the model version sounds much better).
+    interimModelWaitMs: (Number.parseInt(env.ADA_INTERIM_MODEL_WAIT ?? "10", 10) || 10) * 1000,
+    // Forced spoken language (ADA_VOICE_LANG): "" = detect from the text.
+    voiceLang: normalizeVoiceLang(env.ADA_VOICE_LANG),
     backend: env.ADA_TTS_BACKEND || "auto",
     dryRun: env.ADA_VOICE_DRY_RUN === "1",
   }
+}
+
+// ADA_VOICE_LANG → a supported code (es|en|fr|de|it|pt|ca) or "" (auto/detect).
+function normalizeVoiceLang(v) {
+  const l = String(v ?? "").trim().toLowerCase().split("-")[0].split("_")[0]
+  return ["es", "en", "fr", "de", "it", "pt", "ca"].includes(l) ? l : ""
 }
 
 // ---------------------------------------------------------------------------
@@ -186,7 +205,8 @@ const G = (globalThis.__adaVoiceState ??= {
   reads: new Map(), // turn key → timestamp of the last read
   interimNoted: new Map(), // session:textKey → timestamp (dedup across subscriptions)
   lastInterim: new Map(), // sessionID → timestamp of the last interim note (throttle)
-  interimPending: new Map(), // sessionID → { text, key, timer } of a queued narration note
+  interimPending: new Map(), // sessionID → { text, key, timer, sum } of a queued narration note
+  interimGen: 0,    // bumped per note attempt: an in-flight model wait aborts if stale
   speakToken: 0,    // token of the playback marked in voice-busy.json
 })
 // Repairs preexisting state: an earlier version of the plugin (without a
@@ -202,10 +222,12 @@ if (typeof G.speakToken !== "number" || !Number.isFinite(G.speakToken)) {
 if (!(G.interimNoted instanceof Map)) G.interimNoted = new Map()
 if (!(G.lastInterim instanceof Map)) G.lastInterim = new Map()
 if (!(G.interimPending instanceof Map)) G.interimPending = new Map()
+if (typeof G.interimGen !== "number" || !Number.isFinite(G.interimGen)) G.interimGen = 0
 
 const READ_DEDUP_MS = 10_000 // window: a repeated identical read → ignored
 const INTERIM_DEDUP_MS = 60_000 // window: the same narration text → one interim note
 const INTERIM_DELAY_MS = 4_000 // quiet stream this long → speak the pending note
+const VERSION = "2026-12-13.2" // build stamp, logged on load (diagnose what runs)
 
 // Playback flag: the TUI part (voice loop) uses it to know while it is
 // speaking and not listen again until it finishes (prevents the microphone
@@ -360,9 +382,11 @@ function focusedSessionID() {
 function summarizeForVoice(text, cfg) {
   return new Promise((resolve) => {
     const summaryPy = join(ADA_HOME, "scripts", "spoken-summary.py")
+    const args = [summaryPy, "--model", cfg.modelRef, "--cwd", ADA_HOME]
+    if (cfg.voiceLang) args.push("--lang", cfg.voiceLang)
     let child
     try {
-      child = spawn("python3", [summaryPy, "--model", cfg.modelRef, "--cwd", ADA_HOME], {
+      child = spawn("python3", args, {
         stdio: ["pipe", "pipe", "ignore"],
       })
     } catch (e) {
@@ -459,9 +483,13 @@ function interimNoted(key) {
 function speakInterim(text, lang, cfg) {
   cutInterim() // a new note supersedes the previous one
   const speakSh = join(ADA_HOME, "skill", "tts-speak", "scripts", "speak.sh")
+  // No explicit --lang for "auto": speak.sh then applies its own default
+  // chain (TTS_LANG env → ADA_VOICE_LANG from .env → detection).
+  const shArgs = ["--backend", cfg.backend]
+  if (lang && lang !== "auto") shArgs.push("--lang", lang)
   let sh
   try {
-    sh = spawn(speakSh, ["--backend", cfg.backend, "--lang", lang], {
+    sh = spawn(speakSh, shArgs, {
       stdio: ["pipe", "ignore", "ignore"],
       detached: true, // own group: cutInterim() kills speak.sh + the player
     })
@@ -482,34 +510,104 @@ function speakInterim(text, lang, cfg) {
   })
 }
 
-// Asks scripts/interim-note.py for the spoken note + language of one step's
-// narration text, then speaks it. The generator trims the text to a couple of
-// sentences (markdown stripped) and detects the language from it; an empty
-// note (nothing worth speaking) → nothing is spoken.
-function spawnInterimNote(text, cfg) {
-  const notePy = join(ADA_HOME, "scripts", "interim-note.py")
-  const args = [notePy, "--text", text, "--lang", "auto"]
+// Does this narration deserve a MODEL summary? Short clean texts are fine
+// with the local trim (instant); long ones or texts with paths/code need the
+// model (the voice would read "/tmp/x" letter by letter, and a run-on
+// sentence needs real compression).
+function needsModelSummary(t) {
+  return (
+    t.length > 160 ||
+    t.includes("/") ||
+    t.includes("\\") ||
+    t.includes("`") ||
+    /\.(py|sh|bash|js|jsx|ts|tsx|json|jsonl|md|txt|log|ya?ml|toml|onnx|csv|tmp)\b/i.test(t)
+  )
+}
+
+// Asks the model (spoken-summary.py --style interim) for a one-sentence
+// progress note of the narration, IN THE BACKGROUND while the turn runs.
+// Returns a handle {child, out, done} (or null if it could not be spawned);
+// waitInterimModel() collects it at flush time. cfg.voiceLang forces the
+// language; otherwise the model keeps the language of the narration.
+function spawnInterimModel(text, cfg) {
+  const summaryPy = join(ADA_HOME, "scripts", "spoken-summary.py")
+  const args = [summaryPy, "--style", "interim", "--model", cfg.modelRef,
+                "--cwd", ADA_HOME, "--timeout", "30"]
+  if (cfg.voiceLang) args.push("--lang", cfg.voiceLang)
   let child
   try {
-    child = spawn("python3", args, {
-      stdio: ["ignore", "pipe", "ignore"],
-    })
+    child = spawn("python3", args, { stdio: ["pipe", "pipe", "ignore"] })
   } catch {
-    return // cannot spawn → skip this note (never break the turn)
+    return null // cannot spawn → the local fallback will be used
   }
-  let out = ""
+  const sum = { child, out: "", done: false }
   child.stdout.on("data", (d) => {
-    out += d
+    sum.out += d
   })
-  child.on("error", () => {})
+  child.on("error", () => {
+    sum.done = true
+  })
   child.on("close", () => {
-    try {
-      const data = JSON.parse(out)
-      const note = (data.note || "").trim()
-      if (note) speakInterim(note, data.lang || "es", cfg)
-    } catch {
-      /* malformed → skip the note */
+    sum.done = true
+  })
+  child.stdin.on("error", () => {}) // the summarizer may exit early
+  child.stdin.write(text)
+  child.stdin.end()
+  return sum
+}
+
+// Waits up to waitMs for the model summary; "" when it is not ready in time
+// (the child is killed so it does not waste the GPU for a note nobody hears).
+function waitInterimModel(sum, waitMs) {
+  return new Promise((resolve) => {
+    const deadline = Date.now() + waitMs
+    const tick = () => {
+      if (sum.done) {
+        resolve((sum.out || "").trim())
+        return
+      }
+      if (Date.now() >= deadline) {
+        try {
+          sum.child.kill("SIGKILL")
+        } catch {
+          /* already dead */
+        }
+        resolve("")
+        return
+      }
+      setTimeout(tick, 250)
     }
+    tick()
+  })
+}
+
+// Local fallback note: scripts/interim-note.py trims the narration to a couple
+// of sentences (markdown AND paths stripped) and resolves the language.
+// {note, lang} or null (never throws: the voice pipeline must not break).
+function localInterimNote(text, cfg) {
+  return new Promise((resolve) => {
+    const notePy = join(ADA_HOME, "scripts", "interim-note.py")
+    const args = [notePy, "--text", text, "--lang", cfg.voiceLang || "auto"]
+    let child
+    try {
+      child = spawn("python3", args, { stdio: ["ignore", "pipe", "ignore"] })
+    } catch {
+      resolve(null)
+      return
+    }
+    let out = ""
+    child.stdout.on("data", (d) => {
+      out += d
+    })
+    child.on("error", () => resolve(null))
+    child.on("close", () => {
+      try {
+        const data = JSON.parse(out)
+        resolve({ note: (data.note || "").trim(), lang: data.lang || "es" })
+      } catch {
+        resolve(null) // malformed → skip the note
+      }
+    })
   })
 }
 
@@ -538,7 +636,13 @@ function queueInterimText(sessionID, text, key, cfg) {
     G.interimPending.delete(sessionID)
     speakPendingEntry(sessionID, prev, cfg)
   }
-  const entry = { text: t, key: key || "", timer: null }
+  const entry = { text: t, key: key || "", timer: null, sum: null }
+  // Kick off the model summary NOW (in the background, while the turn runs):
+  // at flush time the note is spoken if it is ready in time, otherwise the
+  // local trim is used. Only for texts that need it (long / paths / code).
+  if (cfg.summarize && needsModelSummary(t)) {
+    entry.sum = spawnInterimModel(t, cfg)
+  }
   entry.timer = setTimeout(() => {
     // Backstop: the stream went quiet (long tool running) → speak the note.
     const p = G.interimPending.get(sessionID)
@@ -549,9 +653,10 @@ function queueInterimText(sessionID, text, key, cfg) {
   G.interimPending.set(sessionID, entry)
 }
 
-// Speaks one pending narration note (gates + dedup + throttle). The caller
-// takes the entry out of G.interimPending first (clearing its timer).
-function speakPendingEntry(sessionID, entry, cfg) {
+// Speaks one pending narration note (gates + dedup + throttle, then the model
+// summary if ready in time — otherwise the local trim). The caller takes the
+// entry out of G.interimPending first (clearing its timer).
+async function speakPendingEntry(sessionID, entry, cfg) {
   if (!entry) return
   if (!cfg.interimSpeak || !cfg.autoSpeak) return
   const focused = focusedSessionID()
@@ -568,8 +673,22 @@ function speakPendingEntry(sessionID, entry, cfg) {
     log(`[DRY-RUN] interim note for ${sessionID}`)
     return
   }
+  // Generation: while we wait for the model (seconds), a NEWER note may
+  // supersede this one → a stale wait must not speak an old note.
+  const gen = ++G.interimGen
   log(`interim note for session ${sessionID}`)
-  spawnInterimNote(entry.text, cfg)
+  let note = entry.sum ? await waitInterimModel(entry.sum, cfg.interimModelWaitMs) : ""
+  if (G.interimGen !== gen) return // superseded while waiting for the model
+  let lang = cfg.voiceLang || "auto"
+  if (!note) {
+    // Model not ready (or not spawned): local trim of the narration.
+    const local = await localInterimNote(entry.text, cfg)
+    if (G.interimGen !== gen) return
+    if (!local || !local.note) return
+    note = local.note
+    lang = local.lang
+  }
+  speakInterim(note, lang, cfg)
 }
 
 // Flush trigger of session.tool.called (execution start): the previous text
@@ -583,12 +702,20 @@ function flushInterimPending(sessionID, cfg) {
 }
 
 // Discards the pending note of a session (turn ended: the final answer takes
-// over; or plugin unload).
+// over; or plugin unload). Kills its model summary if one is in flight.
 function cancelInterimPending(sessionID) {
   const p = G.interimPending.get(sessionID)
   if (!p) return
   G.interimPending.delete(sessionID)
   clearTimeout(p.timer)
+  if (p.sum) {
+    p.sum.done = true
+    try {
+      p.sum.child.kill("SIGKILL") // nobody will hear it: free the GPU
+    } catch {
+      /* already dead */
+    }
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -642,7 +769,7 @@ export default Plugin.define({
   id: "ada-voice",
   setup(ctx) {
     LOG_FILE = join(ADA_HOME, ".ada", "plugin-ada-voice.log")
-    log(`loaded (global; ada: ${ADA_HOME})`)
+    log(`loaded (v${VERSION}; global; ada: ${ADA_HOME})`)
 
     const controller = new AbortController()
 
