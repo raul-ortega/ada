@@ -39,14 +39,21 @@ import sys
 
 # Instruction for the FINAL summary. It must keep the language of the reply
 # (unless --lang forces one) so the TTS picks the matching voice, and stay
-# short and plain (no markdown/preamble).
+# short and plain (no markdown/preamble). Raw identifiers (paths, filenames,
+# URLs, code, command syntax) must be paraphrased into plain words: read
+# aloud by a monolingual voice, "/tmp/x" or "agents.md" come out mangled.
 _SUMMARY_INSTRUCTION = (
     "The following is an assistant reply that will be read aloud by a "
     "text-to-speech voice. Rewrite it as a short spoken summary: one or two "
     "natural sentences, {lang}, conveying the key "
-    "point and any essential result or answer. Do not use markdown, code, "
-    "lists, quotes, emojis, or a preamble such as \"Summary:\". Output ONLY "
-    "the summary text.\n\nReply:\n"
+    "point and any essential result or answer. Do NOT read out file paths, "
+    "filenames, URLs, code or command syntax verbatim — the voice would "
+    "mispronounce them; say what they are in plain words instead (for "
+    "example: \"I updated the agents config file and uploaded the changes "
+    "to the repository\"). You may keep tech terms that are already natural "
+    "in everyday speech (push, commit, deploy, repo). Do not use markdown, "
+    "code, lists, quotes, emojis, or a preamble such as \"Summary:\". "
+    "Output ONLY the summary text.\n\nReply:\n"
 )
 
 # Instruction for INTERIM progress notes (spoken WHILE the agent works): one
@@ -99,6 +106,12 @@ def _strip_unspeakable(t: str) -> str:
     t = _PATH_RE.sub(" ", t)
     t = _EXT_RE.sub(" ", t)
     return re.sub(r"\s+", " ", t).strip()
+
+
+def _has_unspeakable(t: str) -> bool:
+    """True if t holds a URL, a path-like token or a file with an extension —
+    something a monolingual TTS voice would mangle if read verbatim."""
+    return bool(_URL_RE.search(t) or _PATH_RE.search(t) or _EXT_RE.search(t))
 
 
 def _ada_home() -> str:
@@ -206,8 +219,10 @@ def main() -> int:
         sys.stdout.write(reply)
         return 0
 
-    # Short reply → already concise, no model call.
-    if len(text) <= min_chars:
+    # Short reply → already concise, no model call. UNLESS it carries a raw
+    # identifier (path/filename/code/URL) the voice would mangle: those still
+    # go through the model so they get paraphrased into plain words.
+    if len(text) <= min_chars and not _has_unspeakable(text):
         sys.stdout.write(text)
         return 0
 
