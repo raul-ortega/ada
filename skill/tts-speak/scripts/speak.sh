@@ -58,6 +58,12 @@
 #   TTS_EDGE_VOICE  default edge voice (overridden by --voice)
 #   TTS_PLAYER      force the player (e.g. ffplay); otherwise automatic
 #                   detection: mp3→ffplay, wav→aplay/paplay/pw-play/ffplay
+#   ADA_VOICE_BUSY_FILE  busy-flag path (default <ada>/.ada/voice-busy.json);
+#                   while playing, speak.sh marks it (heartbeat + short ttl) so
+#                   the ada voice loop does not LISTEN to its own voice. It
+#                   never overwrites/removes the plugin's mark (token match).
+#                   Set to an empty value to disable the flag entirely.
+#   TTS_FLAG_TTL    busy-flag staleness in ms (default 15000)
 #
 # Exit codes: 0 ok | 1 usage error | 2 no backend/voice available |
 #             3 synthesis or playback failure
@@ -93,6 +99,110 @@ tmp_in=""
 tmp_out=""
 
 err() { printf 'speak.sh: %s\n' "$*" >&2; }
+
+# ---------------------------------------------------------------------------
+# Busy flag (shared with the ada voice plugin, .ada/voice-busy.json): while
+# ada makes sound the TUI voice loop must not LISTEN (it would capture her
+# own voice and answer itself). The plugin marks the flag when it reads the
+# final answer; speak.sh marks it for every OTHER speech (the agent's own
+# tts-speak calls, interim progress notes, the `ada` CLI), so any sound ada
+# makes blocks the microphone. Rules:
+#   - marks only when no fresh flag exists (never overwrites the plugin's);
+#   - heartbeats while playing, with a short ttl: a killed speak.sh leaves
+#     the flag stale within seconds instead of blocking listening for minutes;
+#   - releases only its OWN mark (token match): never removes the plugin's.
+# ---------------------------------------------------------------------------
+ADA_ROOT=""
+if [ "$SCRIPT_DIR" != "." ]; then
+  ADA_ROOT="$(cd "$SCRIPT_DIR/../../.." 2>/dev/null && pwd || true)"
+fi
+# Explicit ADA_VOICE_BUSY_FILE wins (an empty value disables the flag);
+# otherwise derive it from the repo location (skill/tts-speak/scripts → ada).
+if [ -n "${ADA_VOICE_BUSY_FILE+set}" ]; then
+  FLAG_FILE="$ADA_VOICE_BUSY_FILE"
+elif [ -n "$ADA_ROOT" ]; then
+  FLAG_FILE="$ADA_ROOT/.ada/voice-busy.json"
+else
+  FLAG_FILE=""
+fi
+FLAG_TOKEN=""          # our mark (negative PID: never equals the plugin counter)
+FLAG_TTL_MS="${TTS_FLAG_TTL:-15000}"   # stale after this long without heartbeat
+
+flag_now_ms() {
+  local ns
+  ns="$(date +%s%3N 2>/dev/null || true)"
+  case "$ns" in
+    *[!0-9]*) ns="$(( $(date +%s 2>/dev/null || echo 0) * 1000 ))" ;;
+  esac
+  printf '%s' "$ns"
+}
+
+flag_is_fresh() {
+  # true if a fresh flag exists (someone is speaking): plugin marks carry no
+  # ttl (3-minute window, the TUI's default); ours carry the short ttl.
+  if [ -z "$FLAG_FILE" ] || [ ! -f "$FLAG_FILE" ]; then
+    return 1
+  fi
+  awk -v now="$(flag_now_ms)" '
+    {
+      ts = 0; ttl = 0
+      if (match($0, /"ts":[0-9]+/)) ts = substr($0, RSTART + 5, RLENGTH - 5) + 0
+      if (match($0, /"ttl":[0-9]+/)) ttl = substr($0, RSTART + 6, RLENGTH - 6) + 0
+      if (ts <= 0) exit 1
+      if (ttl <= 0) ttl = 180000
+      exit (now - ts <= ttl) ? 0 : 1
+    }' "$FLAG_FILE" 2>/dev/null
+}
+
+flag_write() {
+  if [ -z "$FLAG_FILE" ]; then
+    return 0
+  fi
+  mkdir -p "$(dirname "$FLAG_FILE")" 2>/dev/null || true
+  local tmpf="$FLAG_FILE.tmp.$$"
+  if printf '{"ts":%s,"token":%s,"src":"tts","ttl":%s}\n' \
+      "$(flag_now_ms)" "$FLAG_TOKEN" "$FLAG_TTL_MS" > "$tmpf" 2>/dev/null; then
+    mv -f "$tmpf" "$FLAG_FILE" 2>/dev/null || rm -f "$tmpf" 2>/dev/null || true
+  else
+    rm -f "$tmpf" 2>/dev/null || true
+  fi
+  return 0
+}
+
+flag_mark() {
+  if [ -z "$FLAG_FILE" ]; then
+    return 0
+  fi
+  if flag_is_fresh; then
+    return 0 # someone else's fresh mark (the plugin's): do not touch it
+  fi
+  FLAG_TOKEN="-$$" # negative: never equal to the plugin's positive counter
+  flag_write
+  return 0
+}
+
+flag_write_own() {
+  # heartbeat: refresh ts only while OUR mark is still the one in the file
+  if [ -z "$FLAG_TOKEN" ]; then
+    return 0
+  fi
+  if grep -q "\"token\":$FLAG_TOKEN[,}]" "$FLAG_FILE" 2>/dev/null; then
+    flag_write
+  fi
+  return 0
+}
+
+flag_release() {
+  # remove the flag ONLY if it is ours (token match): the plugin's mark is
+  # removed by the plugin itself when its read ends.
+  if [ -z "$FLAG_TOKEN" ]; then
+    return 0
+  fi
+  if grep -q "\"token\":$FLAG_TOKEN[,}]" "$FLAG_FILE" 2>/dev/null; then
+    rm -f "$FLAG_FILE" 2>/dev/null || true
+  fi
+  return 0
+}
 
 usage() {
   cat <<'EOF'
@@ -497,11 +607,32 @@ play_output() {
     done
     [ -n "$player" ] || { err "no audio player available (aplay/paplay/pw-play/ffplay)"; exit 3; }
   fi
+  # Run the player in the background so the busy flag can be heartbeated
+  # while it lives: a killed speak.sh must not leave the flag blocking the
+  # microphone for long (the ttl goes stale seconds after the last beat).
+  local -a play_cmd
   case "$player" in
-    *ffplay)           ffplay -nodisp -autoexit -loglevel quiet "$tmp_out" ;;
-    *aplay|*paplay)    "$player" -q "$tmp_out" ;;
-    *)                 "$player" "$tmp_out" ;;
+    *ffplay)        play_cmd=(ffplay -nodisp -autoexit -loglevel quiet "$tmp_out") ;;
+    *aplay|*paplay) play_cmd=("$player" -q "$tmp_out") ;;
+    *)              play_cmd=("$player" "$tmp_out") ;;
   esac
+  flag_mark
+  "${play_cmd[@]}" &
+  local player_pid=$!
+  local prc=0
+  # heartbeat every 5 s (in 1 s steps: short utterances add no visible delay)
+  local beats=0
+  while kill -0 "$player_pid" 2>/dev/null; do
+    sleep 1
+    beats=$((beats + 1))
+    if [ $((beats % 5)) -eq 0 ]; then
+      kill -0 "$player_pid" 2>/dev/null || break
+      flag_write_own
+    fi
+  done
+  wait "$player_pid" || prc=$?
+  flag_release
+  return "$prc"
 }
 
 # ---------------------------------------------------------------------------
@@ -594,7 +725,11 @@ main() {
     tmp_out="$(mktemp --suffix=.wav)"
   fi
   tmp_in="$(mktemp --suffix=.txt)"
-  trap 'rm -f "$tmp_out" "$tmp_in"' EXIT
+  trap 'rm -f "$tmp_out" "$tmp_in"; flag_release' EXIT
+  # Termination signals (the plugin cuts speech, the user interrupts the
+  # turn): release our busy mark so the microphone unblocks right away.
+  trap 'flag_release; exit 143' TERM
+  trap 'flag_release; exit 130' INT
 
   if ! synthesize; then
     exit 3

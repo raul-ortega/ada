@@ -210,7 +210,11 @@ const INTERIM_DEDUP_MS = 60_000 // window: the same tool call → one interim no
 
 // Playback flag: the TUI part (voice loop) uses it to know while it is
 // speaking and not listen again until it finishes (prevents the microphone
-// from capturing the very answer being read aloud).
+// from capturing the very answer being read aloud). TWO writers share it:
+// this plugin (final-answer reads; marks carry a small positive token and
+// NO ttl) and speak.sh itself (the agent's own tts-speak calls, interim
+// notes: marks carry src "tts", a negative token and a short ttl +
+// heartbeat). Each removes only its own mark (token match).
 const BUSY_FILE = join(ADA_HOME, ".ada", "voice-busy.json")
 
 function markSpeaking() {
@@ -228,6 +232,16 @@ function unmarkSpeaking(token) {
   // itself: with contaminated state (previous versions without a token) we
   // must always clear, never block forever.
   if (Number.isFinite(token) && Number.isFinite(G.speakToken) && token !== G.speakToken) return
+  try {
+    // Remove only OUR mark: speak.sh writes its own flag (src "tts", a
+    // negative token) for the agent's voice / interim notes and releases it
+    // when it ends; removing it here would unblock the microphone while ada
+    // is still speaking. A flag without a numeric token is legacy: remove.
+    const d = JSON.parse(readFileSync(BUSY_FILE, "utf8"))
+    if (d && typeof d.token === "number" && d.token !== token) return
+  } catch {
+    /* no flag: nothing to remove */
+  }
   try {
     rmSync(BUSY_FILE, { force: true })
   } catch {

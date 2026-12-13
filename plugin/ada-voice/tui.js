@@ -23,6 +23,15 @@
 //   5. listens again: the next command can be given without typing
 //      anything (until /ada off).
 //
+// Flag system against self-listening (.ada/voice-busy.json): whoever
+// speaks writes a mark (ts + token; speak.sh marks add src "tts" and a
+// short ttl + heartbeat) and removes it when done. The voice loop honours
+// it in three places: it waits before opening the microphone, a watchdog
+// CUTS the recording (and discards the audio) if ada starts speaking while
+// the mic is open, and the turn-end fallback ignores mid-turn speech marks.
+// This covers every sound source: the final-answer read, the interim
+// progress notes and the agent's own tts-speak calls.
+//
 // The server part (index.js) reads the answer aloud when the turn ends
 // (only the session with voice focus).
 //
@@ -141,7 +150,7 @@ function buildCfg(env) {
 // Auxiliary processes
 // ---------------------------------------------------------------------------
 
-function run(cmd, args, opts = {}) {
+function run(cmd, args, opts = {}, onChild) {
   return new Promise((resolve) => {
     let out = ""
     let err = ""
@@ -160,6 +169,13 @@ function run(cmd, args, opts = {}) {
       return
     }
     currentChild = child
+    if (onChild) {
+      try {
+        onChild(child)
+      } catch {
+        /* the callback must never break the run */
+      }
+    }
     child.stdout.on("data", (d) => {
       out += d
     })
@@ -382,10 +398,12 @@ function waitTurnComplete(context, sessionID, isStopped) {
       // Fallback 2: read flag — if it is marked around the start of the wait
       // (up to 5 s before, to avoid races), the turn ended (the server only
       // reads after the turn). A residual flag from an earlier read is
-      // ignored.
+      // ignored. Flags with src "tts" (speak.sh: interim notes, the agent's
+      // own voice) can appear MID-turn and are not a turn-end signal.
       try {
         const d = JSON.parse(readFileSync(BUSY_FILE, "utf8"))
         if (
+          d?.src !== "tts" &&
           typeof d?.ts === "number" &&
           d.ts >= started - 5000 &&
           Date.now() - d.ts < SPEAK_TIMEOUT_MS
@@ -408,11 +426,16 @@ function waitTurnComplete(context, sessionID, isStopped) {
 //   2. Wait for it to DISAPPEAR (read finished), with SPEAK_TIMEOUT.
 const SPEAK_APPEAR_GRACE_MS = 8_000
 
-// Is there a read-aloud in progress right now? (recent flag)
+// Is there a read-aloud in progress right now? (fresh flag: the plugin's
+// final-answer read, an interim note or ada's own speak.sh calls — flags
+// with a ttl go stale quickly after a kill; marks without one use the long
+// default window, as before)
 function speakingNow() {
   try {
     const d = JSON.parse(readFileSync(BUSY_FILE, "utf8"))
-    return typeof d?.ts === "number" && Date.now() - d.ts <= SPEAK_TIMEOUT_MS
+    if (typeof d?.ts !== "number") return false
+    const ttl = Number.isFinite(d.ttl) && d.ttl > 0 ? d.ttl : SPEAK_TIMEOUT_MS
+    return Date.now() - d.ts <= ttl
   } catch {
     return false // no flag (or unreadable)
   }
@@ -422,7 +445,9 @@ async function waitSpeakingDone(isStopped) {
   const readFlag = () => {
     try {
       const d = JSON.parse(readFileSync(BUSY_FILE, "utf8"))
-      if (typeof d?.ts === "number" && Date.now() - d.ts <= SPEAK_TIMEOUT_MS) return d
+      if (typeof d?.ts !== "number") return null
+      const ttl = Number.isFinite(d.ttl) && d.ttl > 0 ? d.ttl : SPEAK_TIMEOUT_MS
+      if (Date.now() - d.ts <= ttl) return d
     } catch {
       /* no flag (or unreadable) */
     }
@@ -534,14 +559,54 @@ async function voiceLoop(context) {
       // boundSessionID and the next command is sent there.
       sessionID = boundSessionID
       if (!sessionID) break
+      // Flag system: never open the microphone while ada is making sound
+      // (final answer read, interim notes, her own speak.sh calls) — the
+      // mic would capture her voice and she would end up answering herself.
+      if (speakingNow()) {
+        log("ada is speaking; waiting for her to finish before listening")
+        await waitSpeakingDone(() => !voiceMode)
+        if (!voiceMode) break
+      }
       const raw = join(tmpdir(), `ada-voice-${Date.now()}-${Math.random().toString(36).slice(2)}.raw`)
       const args = vadArgs.map((a) => (a === "__RAW__" ? raw : a))
+      let capturedOwnVoice = false // watchdog: ada started speaking during the recording
+      let vadKid = null
       try {
         // 1) Recording with VAD (stops on its own after cfg.silence s of silence)
+        //    + busy-flag watchdog: if ada starts speaking while the mic is
+        //    open, the recording is CUT (it would capture her voice), the
+        //    audio discarded, and we listen again once she finishes.
         toast("🎙 Listening… talk", "info")
         log(`listening (session ${sessionID})…`)
-        const vad = await run(py, args, { env })
+        const watch = setInterval(() => {
+          if (!voiceMode || !vadKid) return
+          if (vadKid.exitCode !== null || vadKid.signalCode !== null) return // recorder gone
+          if (speakingNow()) {
+            capturedOwnVoice = true
+            // Killing vad.py closes its pipe: its arecord child dies with
+            // SIGPIPE, so the microphone is released too.
+            try {
+              vadKid.kill("SIGKILL")
+            } catch {
+              /* already dead */
+            }
+          }
+        }, 300)
+        let vad
+        try {
+          vad = await run(py, args, { env }, (c) => {
+            vadKid = c
+          })
+        } finally {
+          clearInterval(watch)
+        }
         if (!voiceMode) break // stopped during the recording
+        if (capturedOwnVoice) {
+          log("recording cut: ada started speaking (audio discarded)")
+          await waitSpeakingDone(() => !voiceMode)
+          if (!voiceMode) break
+          continue // listen again (the cut audio is never transcribed/sent)
+        }
         if (vad.code !== 0) {
           const detail = vad.stderr.split("\n").filter(Boolean).slice(-1)[0] ?? ""
           const cause =
