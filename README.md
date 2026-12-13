@@ -8,7 +8,7 @@ Named after Ada Lovelace, the first programmer in history.
 
 - **Hands-free voice loop**: automatic voice activity detection (VAD) — talk naturally, press nothing; recording stops by itself after a few seconds of silence.
 - **100% local speech-to-text**: faster-whisper on CPU; your audio never leaves the machine.
-- **Multilingual text-to-speech**: answers are read aloud **in the language they are written in** (es/en/fr/de/it/pt/ca) with automatic language detection. TTS backends: edge-tts (neural, online), piper (100% local) and espeak-ng (last resort).
+- **Multilingual text-to-speech**: answers are read aloud **in the language they are written in** (es/en/fr/de/it/pt/ca) with automatic language detection — or in a forced language (`ADA_VOICE_LANG`). TTS backends: edge-tts (neural, online), piper (100% local) and espeak-ng (last resort).
 - **Spoken summaries**: the model compresses each answer into a short spoken reply instead of reading the whole result (the full answer stays in the session). Disable with `ADA_SPEAK_SUMMARY=0`.
 - **Interim progress voice**: while the agent works, Ada speaks a brief note per step with **the agent's own narration** between tool calls — the model compresses it into one short spoken sentence (no paths, no code: "B2g running, hands off the bench" … "They finished, now I compare phases"), never the raw commands — so you hear the steps advancing, not only the final answer. Throttled (max one note every `ADA_INTERIM_INTERVAL` s). Disable with `ADA_INTERIM_SPEAK=0`.
 - **Persistent, resumable sessions**: everything Ada does stays in an OpenCode session you can reopen by hand at any time.
@@ -35,7 +35,7 @@ Named after Ada Lovelace, the first programmer in history.
 
 1. **Input**: Ada listens continuously (energy VAD calibrated against ambient noise): when it detects your voice it records, and stops after a few seconds of silence → local transcription with faster-whisper (the audio never leaves the machine).
 2. **Agent**: the text is sent to the persistent OpenCode session (`opencode run --session`). The agent can use tools and work on whatever you ask.
-3. **Output**: while the agent works, a **brief progress note** is spoken per step with the agent's narration between tool calls (so you hear it advancing); then the final answer is **summarized by the model** into a short spoken reply (the full answer stays in the session), cleaned of markdown (code, tables, links…) and read aloud through the `tts-speak` skill. The voice follows the language of the text. Set `ADA_SPEAK_SUMMARY=0` to read the full (truncated) answer, or `ADA_INTERIM_SPEAK=0` to skip the interim notes.
+3. **Output**: while the agent works, a **brief progress note** is spoken per step with the agent's narration between tool calls (so you hear it advancing); then the final answer is **summarized by the model** into a short spoken reply (the full answer stays in the session), cleaned of markdown (code, tables, links…) and read aloud through the `tts-speak` skill. The voice follows the language of the text (or `ADA_VOICE_LANG` forces one). Set `ADA_SPEAK_SUMMARY=0` to read the full (truncated) answer, or `ADA_INTERIM_SPEAK=0` to skip the interim notes.
 
 ### Sessions: everything stays in OpenCode
 
@@ -65,7 +65,7 @@ The installer is idempotent (safe to re-run) and leaves everything ready:
 - the `ada-voice` plugin linked into `~/.config/opencode/plugins/ada-voice`
 - the `ada` command in `~/.local/bin/`
 
-If you had opencode TUIs open, restart them (or `/reload`) so they load the plugin.
+If you had opencode TUIs open, **restart them completely**: the server part of the plugin hot-reloads on file changes, but the TUI part only loads at startup (`/reload` is not enough for it). The log (`.ada/plugin-ada-voice.log`) shows a version stamp (`loaded (v…)`) so you can check which code each process runs.
 
 ## Usage
 
@@ -124,13 +124,13 @@ Main keys:
 
 On top of `ada`'s voice loop, the project ships a global OpenCode plugin that loads in **every** opencode instance, in any project:
 
-- **Voice mode (`/ada on` / `/ada off`; a bare `/ada` also turns it on)**: continuous voice in the active TUI session — you record via microphone (auto VAD), it is transcribed locally and sent to that session; then it listens again for the next command without typing anything. A **busy flag** (`.ada/voice-busy.json`) keeps Ada from listening to herself: every sound she makes (the answer being read aloud, interim progress notes, her own `tts-speak` calls) marks it, and the voice loop waits before recording and CUTS any recording that starts while she is speaking (the audio is discarded, never sent).
+- **Voice mode (`/ada on` / `/ada off`; a bare `/ada` also turns it on)**: continuous voice in the active TUI session — you record via microphone (auto VAD), it is transcribed locally and sent to that session; then it listens again for the next command without typing anything. A **busy flag** (`.ada/voice-busy.json`) keeps Ada from listening to herself: every sound she makes (the answer being read aloud, interim progress notes, her own `tts-speak` calls) marks it, and the voice loop waits before recording and CUTS any recording that starts while she is speaking (the audio is discarded, never sent). As a second line of defence, an **echo guard** never sends the same transcript twice within 2 minutes.
 - **Read-aloud (output)**: when the active session finishes its turn, a short **model summary** of the final answer is read through the same channel as `ada` (the full answer stays in the session); the voice follows the language of the text. `ADA_SPEAK_SUMMARY=0` reads the full answer instead.
 - **Interim progress voice (output)**: while the turn runs, a brief note per step with the agent's narration between tool calls is spoken (the model compresses it into one short sentence — no paths, no code — with a local trim as fallback), throttled to one note every `ADA_INTERIM_INTERVAL` s and only for the focused session. `ADA_INTERIM_SPEAK=0` disables it.
 - **Voice focus**: only the session you are working on is read aloud. Without a recorded focus, all are read.
 - It skips `ada`'s own voice session (to avoid speaking twice) and child sessions (subagents). If a new answer arrives while one is being read, the previous one is cut.
 - **Locating the ada project**: the plugin is installed as a symlink into the repo and finds it automatically (scripts, `.env`, log). If you move or copy the plugin elsewhere, set `ADA_VOICE_HOME=/path/to/ada`.
-- Diagnostics in `.ada/plugin-ada-voice.log`; test without sound with `ADA_VOICE_DRY_RUN=1`.
+- Diagnostics in `.ada/plugin-ada-voice.log` (each part logs a version stamp on load); test without sound with `ADA_VOICE_DRY_RUN=1`.
 
 ## TTS (`tts-speak` skill)
 
@@ -155,7 +155,7 @@ ada/
 │   ├── oc-parse.py        ← parses the JSONL of `opencode run` (last step)
 │   ├── oc-interim.py      ← CLI watcher: speaks interim notes from the agent's narration (JSONL stream)
 │   ├── speakable.py       ← markdown → speakable text + size limit
-│   ├── spoken-summary.py  ← reply → short spoken summary (model, local fallback)
+│   ├── spoken-summary.py  ← reply → short spoken summary (model, local fallback; final + interim styles)
 │   └── interim-note.py    ← step narration + language → brief spoken note (shared by CLI + plugin)
 ├── skill/
 │   └── tts-speak/         ← multilingual TTS: speak.sh (edge/piper/espeak) + setup-voice.sh
@@ -178,7 +178,7 @@ ada/
 - [x] Automatic voice on every TUI answer (`ada-voice` plugin)
 - [x] Multilingual TTS (language detection + per-language voices)
 - [x] Spoken summaries (the model compresses each answer before reading it)
-- [x] Interim progress voice (brief spoken note as each tool/step starts)
+- [x] Interim progress voice (model-summarized note of the agent's narration per step)
 - [x] Wake word
 - [ ] Long-running tasks asynchronously (Ada keeps working while you keep talking)
 - [ ] Shortcuts/hotkeys under Wayland
@@ -190,7 +190,7 @@ Bug reports, feature requests and pull requests are welcome:
 
 1. Fork the repository and create a branch from `development`.
 2. Make your changes — the code is plain bash, JavaScript and Python, with no build step.
-3. Keep user-facing messages (logs, errors, toasts, help) in **English**; the spoken output keeps following the language of the text.
+3. Keep user-facing messages (logs, errors, toasts, help) in **English**; the spoken output keeps following the language of the text (unless `ADA_VOICE_LANG` forces one).
 4. Open a pull request against `development`.
 
 Quick sanity checks before submitting: `bash -n` on the shell scripts, `node --check` on the plugin files, and `ada status` running cleanly.
