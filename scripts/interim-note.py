@@ -1,17 +1,22 @@
 #!/usr/bin/env python3
 """interim-note.py — short spoken progress note for ada.
 
-Given the tool the agent is using and the conversation language, produces a
-very short note ("Running a command…") that ada speaks WHILE it works, so the
-user hears that the steps are progressing (not only the final answer). Shared
-by the two voice entry points: the `ada` CLI (scripts/oc-interim.py watcher)
-and the ada-voice plugin (plugin/ada-voice/index.js).
+Given the tool the agent is using, the command it runs (when available) and
+the conversation language, produces a very short note that ada speaks WHILE it
+works, so the user hears that the steps are progressing (not only the final
+answer). For shell commands the note describes WHAT is being done in a few
+words ("Checking the repository…", "Compiling the project…") WITHOUT naming
+files; unknown commands fall back to a generic note. Shared by the two voice
+entry points: the `ada` CLI (scripts/oc-interim.py watcher) and the ada-voice
+plugin (plugin/ada-voice/index.js).
 
 Usage:
-  interim-note.py --tool NAME [--lang auto|es|en|fr|de|it|pt|ca] [--sample TEXT]
+  interim-note.py --tool NAME [--cmd TEXT] [--lang auto|es|en|...] [--sample TEXT]
 
   --tool    tool name from the event (shell, read, edit, …); an unknown tool
             falls back to a generic "still working" note.
+  --cmd     command text of shell tools (used to describe what runs). Without
+            it, shell tools get the generic note.
   --lang    note language. "auto" (default) detects it from --sample with the
             same function-word heuristic as speak.sh; with no/undetectable
             sample it resolves to Spanish.
@@ -19,14 +24,18 @@ Usage:
             message / utterance). Optional.
 
 Output (stdout): a single JSON object {"lang": "<resolved>", "note": "<phrase>"}.
-The caller speaks <note> with `speak.sh --lang <lang>` so the short note is not
-re-detected (a 2-3 word note has too few function words to detect reliably).
+The note is EMPTY ("") when ada is already speaking through the command itself
+(e.g. the tts-speak skill): the caller must then say nothing. The caller speaks
+<note> with `speak.sh --lang <lang>` so the short note is not re-detected (a
+2-5 word note has too few function words to detect reliably).
 
 Always exits 0 and always prints valid JSON: a missing note must never break
 the voice pipeline.
 """
 import argparse
 import json
+import os
+import re
 import sys
 
 # ---------------------------------------------------------------------------
@@ -71,8 +80,6 @@ def _normalize(text: str) -> str:
 
 def detect_lang(text: str) -> str:
     """Function-word heuristic → language code (es|en|fr|de|it|pt|ca)."""
-    import re
-
     toks = re.findall(r"[a-z]+", _normalize(text or ""))
     if not toks:
         return "es"
@@ -133,14 +140,8 @@ def _cat(tool: str) -> str:
     return "default"
 
 
-# category → {lang: phrase}. Kept very short ("en pocas palabras").
+# category → {lang: phrase}. Kept very short (a few words).
 _PHRASES = {
-    "shell": {
-        "es": "Ejecutando un comando…", "en": "Running a command…",
-        "fr": "J'exécute une commande…", "de": "Ich führe einen Befehl aus…",
-        "it": "Eseguo un comando…", "pt": "Executando um comando…",
-        "ca": "Executant una ordre…",
-    },
     "read": {
         "es": "Revisando archivos…", "en": "Reading files…",
         "fr": "Je lis des fichiers…", "de": "Ich lese Dateien…",
@@ -185,9 +186,339 @@ _PHRASES = {
     },
 }
 
+# ---------------------------------------------------------------------------
+# Shell commands: rule-based description in a few words, never naming files.
+# key → {lang: phrase}. The generic fallback reuses the old shell phrase.
+# ---------------------------------------------------------------------------
 
-def note_for(tool: str, lang: str) -> str:
+_CMD_PHRASES = {
+    "shell": {  # generic fallback (unknown command)
+        "es": "Ejecutando un comando…", "en": "Running a command…",
+        "fr": "J'exécute une commande…", "de": "Ich führe einen Befehl aus…",
+        "it": "Eseguo un comando…", "pt": "Executando um comando…",
+        "ca": "Executant una ordre…",
+    },
+    "git_check": {
+        "es": "Revisando el repositorio…", "en": "Checking the repository…",
+        "fr": "Je vérifie le dépôt…", "de": "Ich prüfe das Repository…",
+        "it": "Controllo il repository…", "pt": "Verificando o repositório…",
+        "ca": "Revisant el repositori…",
+    },
+    "git_save": {
+        "es": "Guardando cambios en git…", "en": "Saving changes to git…",
+        "fr": "J'enregistre les changements…", "de": "Ich speichere Änderungen…",
+        "it": "Salvo le modifiche…", "pt": "Salvando alterações no git…",
+        "ca": "Desant canvis a git…",
+    },
+    "git_sync": {
+        "es": "Sincronizando el repositorio…", "en": "Syncing the repository…",
+        "fr": "Je synchronise le dépôt…", "de": "Ich synchronisiere das Repository…",
+        "it": "Sincronizzo il repository…", "pt": "Sincronizando o repositório…",
+        "ca": "Sincronitzant el repositori…",
+    },
+    "git_other": {
+        "es": "Trabajando con git…", "en": "Working with git…",
+        "fr": "Je travaille avec git…", "de": "Ich arbeite mit git…",
+        "it": "Lavoro con git…", "pt": "Trabalhando com o git…",
+        "ca": "Treballant amb git…",
+    },
+    "list": {
+        "es": "Revisando el directorio…", "en": "Listing the directory…",
+        "fr": "Je liste le répertoire…", "de": "Ich liste das Verzeichnis…",
+        "it": "Listo la directory…", "pt": "Listando o diretório…",
+        "ca": "Llistant el directori…",
+    },
+    "read_file": {
+        "es": "Leyendo un archivo…", "en": "Reading a file…",
+        "fr": "Je lis un fichier…", "de": "Ich lese eine Datei…",
+        "it": "Leggo un file…", "pt": "Lendo um arquivo…",
+        "ca": "Llegint un fitxer…",
+    },
+    "search": {
+        "es": "Buscando en el proyecto…", "en": "Searching the project…",
+        "fr": "Je cherche dans le projet…", "de": "Ich durchsuche das Projekt…",
+        "it": "Cerco nel progetto…", "pt": "Procurando no projeto…",
+        "ca": "Cercant al projecte…",
+    },
+    "build": {
+        "es": "Compilando el proyecto…", "en": "Building the project…",
+        "fr": "Je compile le projet…", "de": "Ich baue das Projekt…",
+        "it": "Compilo il progetto…", "pt": "Compilando o projeto…",
+        "ca": "Compilant el projecte…",
+    },
+    "test": {
+        "es": "Ejecutando las pruebas…", "en": "Running the tests…",
+        "fr": "J'exécute les tests…", "de": "Ich führe die Tests aus…",
+        "it": "Eseguo i test…", "pt": "Executando os testes…",
+        "ca": "Executant les proves…",
+    },
+    "run_app": {
+        "es": "Ejecutando la aplicación…", "en": "Running the application…",
+        "fr": "J'exécute l'application…", "de": "Ich starte die Anwendung…",
+        "it": "Eseguo l'applicazione…", "pt": "Executando a aplicação…",
+        "ca": "Executant l'aplicació…",
+    },
+    "install": {
+        "es": "Instalando dependencias…", "en": "Installing dependencies…",
+        "fr": "J'installe des dépendances…", "de": "Ich installiere Abhängigkeiten…",
+        "it": "Installo dipendenze…", "pt": "Instalando dependências…",
+        "ca": "Instalant dependències…",
+    },
+    "download": {
+        "es": "Descargando de la red…", "en": "Downloading from the web…",
+        "fr": "Je télécharge sur le réseau…", "de": "Ich lade aus dem Netz…",
+        "it": "Scarico dalla rete…", "pt": "Baixando da rede…",
+        "ca": "Descarregant de la xarxa…",
+    },
+    "script": {
+        "es": "Ejecutando un script…", "en": "Running a script…",
+        "fr": "J'exécute un script…", "de": "Ich führe ein Skript aus…",
+        "it": "Eseguo uno script…", "pt": "Executando um script…",
+        "ca": "Executant un script…",
+    },
+    "process": {
+        "es": "Revisando procesos…", "en": "Checking processes…",
+        "fr": "Je vérifie les processus…", "de": "Ich prüfe die Prozesse…",
+        "it": "Controllo i processi…", "pt": "Verificando processos…",
+        "ca": "Revisant processos…",
+    },
+    "remove": {
+        "es": "Eliminando archivos…", "en": "Removing files…",
+        "fr": "Je supprime des fichiers…", "de": "Ich lösche Dateien…",
+        "it": "Elimino i file…", "pt": "Removendo arquivos…",
+        "ca": "Eliminant fitxers…",
+    },
+    "move": {
+        "es": "Modificando archivos…", "en": "Updating files…",
+        "fr": "Je modifie des fichiers…", "de": "Ich ändere Dateien…",
+        "it": "Modifico i file…", "pt": "Modificando arquivos…",
+        "ca": "Modificant fitxers…",
+    },
+    "system": {
+        "es": "Comprobando el sistema…", "en": "Checking the system…",
+        "fr": "Je vérifie le système…", "de": "Ich prüfe das System…",
+        "it": "Controllo il sistema…", "pt": "Verificando o sistema…",
+        "ca": "Comprovant el sistema…",
+    },
+    "container": {
+        "es": "Gestionando contenedores…", "en": "Managing containers…",
+        "fr": "Je gère des conteneurs…", "de": "Ich verwalte Container…",
+        "it": "Gestisco i container…", "pt": "Gerenciando contêineres…",
+        "ca": "Gestionant contenidors…",
+    },
+    "network": {
+        "es": "Trabajando con la red…", "en": "Working over the network…",
+        "fr": "Je travaille sur le réseau…", "de": "Ich arbeite im Netzwerk…",
+        "it": "Lavoro sulla rete…", "pt": "Trabalhando na rede…",
+        "ca": "Treballant amb la xarxa…",
+    },
+    "sleep": {
+        "es": "Esperando un momento…", "en": "Waiting a moment…",
+        "fr": "J'attends un instant…", "de": "Ich warte einen Moment…",
+        "it": "Aspetto un momento…", "pt": "Aguardando um momento…",
+        "ca": "Esperant un moment…",
+    },
+    "media": {
+        "es": "Procesando un multimedia…", "en": "Processing media…",
+        "fr": "Je traite un média…", "de": "Ich verarbeite Medien…",
+        "it": "Elaboro un multimedia…", "pt": "Processando uma mídia…",
+        "ca": "Processant un multimedia…",
+    },
+}
+
+# base command → key (first match wins; see _cmd_key for the special cases)
+_BASE_MAP = {
+    "ls": "list", "dir": "list", "vdir": "list", "tree": "list",
+    "cat": "read_file", "head": "read_file", "tail": "read_file",
+    "less": "read_file", "more": "read_file", "bat": "read_file", "zcat": "read_file",
+    "grep": "search", "egrep": "search", "fgrep": "search", "rg": "search",
+    "ag": "search", "find": "search", "locate": "search", "ack": "search",
+    "make": "build", "cmake": "build", "ninja": "build", "gcc": "build",
+    "g++": "build", "clang": "build", "cc": "build", "tsc": "build",
+    "webpack": "build", "vite": "build", "gradle": "build", "mvn": "build",
+    "dotnet": "build", "xcodebuild": "build", "platformio": "build", "pio": "build",
+    "pytest": "test", "jest": "test", "vitest": "test", "mocha": "test",
+    "rspec": "test", "phpunit": "test", "nose": "test",
+    "curl": "download", "wget": "download",
+    "python": "script", "python3": "script", "node": "script", "deno": "script",
+    "perl": "script", "ruby": "script", "php": "script", "lua": "script",
+    "ps": "process", "pgrep": "process", "pkill": "process", "kill": "process",
+    "top": "process", "htop": "process", "jobs": "process", "lsof": "process",
+    "fuser": "process",
+    "rm": "remove", "shred": "remove",
+    "cp": "move", "mv": "move", "mkdir": "move", "rmdir": "move", "touch": "move",
+    "ln": "move", "chmod": "move", "chown": "move", "tar": "move", "zip": "move",
+    "unzip": "move", "gzip": "move",
+    "systemctl": "system", "service": "system", "journalctl": "system",
+    "df": "system", "du": "system", "free": "system", "uptime": "system",
+    "uname": "system", "hostname": "system", "date": "system",
+    "timedatectl": "system", "dmesg": "system", "whoami": "system",
+    "pwd": "system", "id": "system",
+    "docker": "container", "podman": "container", "kubectl": "container",
+    "helm": "container",
+    "ssh": "network", "scp": "network", "sftp": "network", "rsync": "network",
+    "ping": "network", "nc": "network", "netstat": "network", "ss": "network",
+    "ip": "network", "ifconfig": "network", "dig": "network",
+    "nslookup": "network", "traceroute": "network",
+    "sleep": "sleep",
+    "ffmpeg": "media", "ffprobe": "media", "convert": "media",
+    "magick": "media", "sox": "media",
+}
+
+# wrappers/env-prefixes stripped from the head of a command
+_WRAPPERS = {"timeout", "sudo", "nohup", "time", "env", "builtin", "command", "xtrace"}
+# segments that only set the scene (dropped when picking the main segment)
+_SKIP_SEGS = {"cd", "export", "source", "set", "alias", "ulimit", "pushd", "popd", "eval"}
+
+_GIT_CHECK = {"status", "diff", "log", "branch", "show", "tag", "blame", "remote", "config", "rev-parse", "describe"}
+_GIT_SAVE = {"add", "commit", "stash"}
+_GIT_SYNC = {"push", "pull", "fetch", "merge", "rebase", "clone"}
+
+_SCRIPT_EXTS = (".sh", ".bash", ".zsh", ".py", ".js", ".mjs", ".cjs", ".ts", ".pl", ".rb")
+
+
+def _cmd_segments(cmd: str):
+    """Split a command line into candidate segments (&&/||/;/newline), dropping
+    the ones that only set the scene (cd, export, …). Returns [] if none."""
+    segs = re.split(r"&&|\|\||;|\n", cmd or "")
+    out = []
+    for s in segs:
+        s = s.strip()
+        if not s:
+            continue
+        toks = s.split()
+        first = toks[0].lower() if toks else ""
+        if first in _SKIP_SEGS:
+            continue
+        out.append(s)
+    return out
+
+
+def _cmd_tokens(seg: str):
+    """Tokens of one segment, with wrappers/env-assignments stripped. Pipes are
+    cut first (the left side carries the action)."""
+    seg = seg.split("|")[0].strip()
+    try:
+        import shlex
+        toks = shlex.split(seg, posix=True)
+    except Exception:
+        toks = seg.split()
+    out = []
+    skip_next = False
+    for t in toks:
+        if skip_next:
+            skip_next = False
+            continue
+        if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", t):
+            continue  # ENV=value prefix
+        low = t.lower()
+        if low in _WRAPPERS:
+            if low == "timeout":
+                skip_next = True  # the duration argument
+            continue
+        out.append(t)
+    return out
+
+
+def _npm_style_key(toks):
+    """npm/pnpm/yarn/bun: the subcommand after an optional 'run' decides."""
+    rest = [t.lower() for t in toks[1:] if not t.startswith("-")]
+    if "run" in rest:
+        rest = rest[rest.index("run") + 1:]
+    if not rest:
+        return ""
+    sub = rest[0]
+    if sub in ("test", "vitest", "jest"):
+        return "test"
+    if sub in ("build", "compile", "pack"):
+        return "build"
+    if sub in ("install", "i", "add", "ci"):
+        return "install"
+    if sub in ("start", "serve", "dev", "preview", "watch"):
+        return "run_app"
+    return ""
+
+
+def _cmd_key(tool: str, cmd: str) -> str:
+    """Rule-based key for the note phrase. "" → generic shell note."""
     cat = _cat(tool)
+    if cat != "shell":
+        return ""  # non-shell tools use the category phrase
+    cmd = (cmd or "").strip()
+    if not cmd:
+        return ""
+    segs = _cmd_segments(cmd)
+    if not segs:
+        return ""
+    toks = _cmd_tokens(segs[0])
+    if not toks:
+        return ""
+    base = os.path.basename(toks[0]).lower()
+    if not base or base in (".", "..", "/"):
+        return ""
+    # script files: ./run_tests.sh → test, ./build.sh → build, other → script
+    if base.endswith(_SCRIPT_EXTS):
+        if "test" in base:
+            return "test"
+        if "build" in base:
+            return "build"
+        return "script"
+    if base == "git":
+        sub = ""
+        for t in toks[1:]:
+            if t.startswith("-"):
+                continue
+            sub = t.lower()
+            break
+        if sub in _GIT_CHECK:
+            return "git_check"
+        if sub in _GIT_SAVE:
+            return "git_save"
+        if sub in _GIT_SYNC:
+            return "git_sync"
+        return "git_other"
+    if base in ("npm", "pnpm", "yarn", "bun"):
+        return _npm_style_key(toks)
+    if base == "go":
+        sub = toks[1].lower() if len(toks) > 1 and not toks[1].startswith("-") else ""
+        return {"build": "build", "install": "build", "test": "test", "run": "run_app"}.get(sub, "")
+    if base == "cargo":
+        sub = toks[1].lower() if len(toks) > 1 and not toks[1].startswith("-") else ""
+        return {"build": "build", "check": "build", "test": "test", "run": "run_app", "install": "install"}.get(sub, "")
+    if base == "make":
+        sub = toks[1].lower() if len(toks) > 1 and not toks[1].startswith("-") else ""
+        return "test" if "test" in sub or "check" in sub else "build"
+    if base in ("pip", "pip3", "apt", "apt-get", "dnf", "yum", "pacman", "zypper", "apk"):
+        flat = " ".join(t.lower() for t in toks[1:4])
+        if "install" in flat or "upgrade" in flat or "remove" in flat:
+            return "install"
+        return ""
+    if base == "python" or base == "python3":
+        # python -m pytest / unittest → test
+        for i, t in enumerate(toks[1:], 1):
+            if t == "-m" and i + 1 < len(toks):
+                mod = toks[i + 1].lower()
+                if mod in ("pytest", "unittest", "nose"):
+                    return "test"
+                break
+        return "script"
+    return _BASE_MAP.get(base, "")
+
+
+def note_for(tool: str, lang: str, cmd: str = "") -> str:
+    """Phrase for a tool call. Empty string = say nothing (e.g. commands that
+    make ada speak themselves: the tts-speak skill)."""
+    if _cat(tool) == "shell" and "speak.sh" in (cmd or ""):
+        return ""  # ada is already talking through this command
+    key = _cmd_key(tool, cmd)
+    if key:
+        table = _CMD_PHRASES.get(key)
+        if table:
+            return table.get(lang) or table["en"]
+    cat = _cat(tool)
+    if cat == "shell":
+        table = _CMD_PHRASES["shell"]
+        return table.get(lang) or table["en"]
     table = _PHRASES.get(cat, _PHRASES["default"])
     return table.get(lang) or table["en"]
 
@@ -203,12 +534,13 @@ def resolve_lang(lang: str, sample: str) -> str:
 def main() -> int:
     ap = argparse.ArgumentParser(description="short spoken progress note for ada")
     ap.add_argument("--tool", default="", help="tool name from the event")
+    ap.add_argument("--cmd", default="", help="command text (shell tools)")
     ap.add_argument("--lang", default="auto", help="note language (auto = detect from --sample)")
     ap.add_argument("--sample", default="", help="text for language detection when --lang auto")
     args = ap.parse_args()
 
     lang = resolve_lang(args.lang, args.sample)
-    note = note_for(args.tool, lang)
+    note = note_for(args.tool, lang, args.cmd)
     # Always valid JSON; never raise (the voice pipeline must not break).
     sys.stdout.write(json.dumps({"lang": lang, "note": note}, ensure_ascii=False))
     return 0

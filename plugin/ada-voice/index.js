@@ -8,10 +8,12 @@
 // <ADA_HOME>/scripts/speakable.py (strips markdown and trims) →
 // <ADA_HOME>/skill/tts-speak/scripts/speak.sh (edge-tts Ximena → piper → espeak).
 //
-// While the turn runs (session.tool.input.started events), it also speaks a
-// BRIEF interim progress note per tool/step ("Running a command…"), throttled
-// (ADA_INTERIM_INTERVAL) so the user hears the steps advancing — not only the
-// final answer. Disable with ADA_INTERIM_SPEAK=0. The note text comes from
+// While the turn runs (session.tool.called events), it also speaks a BRIEF
+// interim progress note per tool/step describing WHAT runs in a few words
+// ("Checking the repository…", "Compiling the project…" — never naming files),
+// throttled (ADA_INTERIM_INTERVAL) so the user hears the steps advancing — not
+// only the final answer. Commands that make ada speak herself (tts-speak) are
+// silent. Disable with ADA_INTERIM_SPEAK=0. The note text comes from
 // <ADA_HOME>/scripts/interim-note.py (shared with the `ada` CLI watcher).
 //
 // ADA_HOME is the Ada project (source of scripts, .env and log): resolved
@@ -40,7 +42,8 @@
 //   ADA_SPEAK_SUMMARY     1 = summarize the reply with the model before
 //                         reading it (default 1; 0 = read the full reply)
 //   ADA_INTERIM_SPEAK     1 = brief spoken progress note as each tool/step
-//                         starts (default 1; 0 = only the final answer)
+//                         starts, describing what runs in a few words
+//                         (default 1; 0 = only the final answer)
 //   ADA_INTERIM_INTERVAL  min seconds between two interim notes (default 10)
 //   ADA_TTS_BACKEND       auto|edge|piper|espeak (default auto)
 //   ADA_VOICE_DRY_RUN     1 = don't play; log what would be read
@@ -185,6 +188,7 @@ const G = (globalThis.__adaVoiceState ??= {
   reads: new Map(), // turn key → timestamp of the last read
   interimNoted: new Map(), // session:callID → timestamp (dedup across subscriptions)
   lastInterim: new Map(), // sessionID → timestamp of the last interim note (throttle)
+  toolNames: new Map(), // callID → tool name (input.started has it; called does not)
   speakToken: 0,    // token of the playback marked in voice-busy.json
 })
 // Repairs preexisting state: an earlier version of the plugin (without a
@@ -199,6 +203,7 @@ if (typeof G.speakToken !== "number" || !Number.isFinite(G.speakToken)) {
 // a stale object without them (undefined.has would throw).
 if (!(G.interimNoted instanceof Map)) G.interimNoted = new Map()
 if (!(G.lastInterim instanceof Map)) G.lastInterim = new Map()
+if (!(G.toolNames instanceof Map)) G.toolNames = new Map()
 
 const READ_DEDUP_MS = 10_000 // window: a repeated identical read → ignored
 const INTERIM_DEDUP_MS = 60_000 // window: the same tool call → one interim note
@@ -464,11 +469,16 @@ function speakInterim(text, lang, cfg) {
 }
 
 // Asks scripts/interim-note.py for the note phrase + language, then speaks it.
-function spawnInterimNote(toolName, lang, cfg) {
+// cmd (shell commands) makes the note describe WHAT runs ("Checking the
+// repository…"); the generator may return an empty note (e.g. speak.sh
+// commands: ada is already talking) → nothing is spoken.
+function spawnInterimNote(toolName, cmd, lang, cfg) {
   const notePy = join(ADA_HOME, "scripts", "interim-note.py")
+  const args = [notePy, "--tool", toolName || "", "--lang", lang]
+  if (cmd) args.push("--cmd", cmd)
   let child
   try {
-    child = spawn("python3", [notePy, "--tool", toolName || "", "--lang", lang], {
+    child = spawn("python3", args, {
       stdio: ["ignore", "pipe", "ignore"],
     })
   } catch {
@@ -490,15 +500,22 @@ function spawnInterimNote(toolName, lang, cfg) {
   })
 }
 
-// Handles a session.tool.input.started event: speaks a brief progress note for
-// the tool the agent just started, gated + throttled to avoid noise.
-function handleInterimTool(ctx, sessionID, toolName, callID) {
+// Handles a session.tool.called event (the tool is STARTING and its input is
+// known): speaks a brief progress note describing what the agent runs, gated +
+// throttled to avoid noise. input is the tool input object ({command} for
+// shell tools; other shapes are accepted defensively).
+function handleInterimTool(ctx, sessionID, toolName, callID, input) {
   const cfg = buildCfg(readEnvFile(join(ADA_HOME, ".env")))
   if (!cfg.interimSpeak || !cfg.autoSpeak) return
   // Only the focused (active) session, and never on top of the final answer.
   const focused = focusedSessionID()
   if (!focused || focused !== sessionID) return
   if (G.current || G.summary) return
+  const cmd = typeof input?.command === "string" ? input.command : ""
+  // A command that makes ada speak itself (tts-speak skill): no note (she is
+  // already talking through it). Checked BEFORE the throttle so a skip does
+  // not consume the interval.
+  if (/speak\.sh/.test(cmd)) return
   // One note per tool call (dedup across the N subscriptions) ...
   if (interimNoted(`${sessionID}:${callID || toolName || "note"}`)) return
   // ... and at most one per interval per session (throttle).
@@ -510,7 +527,7 @@ function handleInterimTool(ctx, sessionID, toolName, callID) {
     return
   }
   log(`interim note for session ${sessionID} (tool: ${toolName || "?"})`)
-  spawnInterimNote(toolName, interimLang(cfg), cfg)
+  spawnInterimNote(toolName, cmd, interimLang(cfg), cfg)
 }
 
 // ---------------------------------------------------------------------------
@@ -571,7 +588,11 @@ export default Plugin.define({
     void (async () => {
       try {
         for await (const event of ctx.event.subscribe({
-          types: ["session.execution.succeeded", "session.tool.input.started"],
+          types: [
+            "session.execution.succeeded",
+            "session.tool.input.started",
+            "session.tool.called",
+          ],
           signal: controller.signal,
         })) {
           // The payload comes in event.data in v2.4.4; other shapes are
@@ -580,10 +601,30 @@ export default Plugin.define({
           const sessionID = d.sessionID ?? event.sessionID
           if (!sessionID) continue
           if (event.type === "session.tool.input.started") {
-            // Interim progress note: brief spoken line for the tool the agent
-            // just started (gated + throttled inside; never breaks the turn).
+            // This event carries the tool NAME but not yet the input, so we
+            // only remember the name (callID → name) for the `called` event,
+            // which fires a moment later WITH the parsed input.
+            const id = d.id || d.callID
+            if (id && d.name) {
+              G.toolNames.set(id, d.name)
+              if (G.toolNames.size > 200) {
+                // cap the map: drop the oldest entries (Map is insertion-ordered)
+                for (const k of G.toolNames.keys()) {
+                  if (G.toolNames.size <= 100) break
+                  G.toolNames.delete(k)
+                }
+              }
+            }
+          } else if (event.type === "session.tool.called") {
+            // The tool is starting and its input is known: speak a brief note
+            // describing what runs (gated + throttled inside; never breaks it).
+            const id = d.id || d.callID || ""
+            let toolName = G.toolNames.get(id) || ""
+            if (!toolName && d.input && typeof d.input.command === "string") {
+              toolName = "shell" // infer from the input shape as a fallback
+            }
             try {
-              handleInterimTool(ctx, sessionID, d.name || "", d.id || "")
+              handleInterimTool(ctx, sessionID, toolName, id, d.input)
             } catch (e) {
               log(`error in interim note: ${e?.message ?? e}`)
             }

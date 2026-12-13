@@ -83,26 +83,29 @@ class InterimSpeaker:
         except Exception:
             pass
 
-    def maybe_speak(self, tool: str) -> None:
+    def maybe_speak(self, tool: str, cmd: str = "") -> None:
         if not self.enabled:
             return
         now = time.monotonic()
         if now - self.last_note < self.interval:
             return  # throttled
-        # Build the note (language + phrase) with the shared generator.
+        # Build the note (language + phrase) with the shared generator. For
+        # shell tools the command describes WHAT runs ("Checking the
+        # repository…"); commands that make ada speak themselves yield an
+        # empty note (say nothing).
+        gen_args = [sys.executable, str(INTERIM_NOTE), "--tool", tool or "",
+                    "--lang", self.lang, "--sample", self.transcript]
+        if cmd:
+            gen_args += ["--cmd", cmd]
         try:
-            r = subprocess.run(
-                [sys.executable, str(INTERIM_NOTE), "--tool", tool or "",
-                 "--lang", self.lang, "--sample", self.transcript],
-                capture_output=True, text=True, timeout=10,
-            )
+            r = subprocess.run(gen_args, capture_output=True, text=True, timeout=10)
             data = json.loads(r.stdout)
             note = (data.get("note") or "").strip()
             lang = data.get("lang") or "es"
         except Exception:
             return  # never break the pipeline on a note failure
         if not note:
-            return
+            return  # nothing to say (e.g. a speak.sh command): no throttle used
         self._cut_current()
         try:
             self.proc = subprocess.Popen(
@@ -161,8 +164,13 @@ def main() -> int:
                 continue
             part = ev.get("part") or {}
             tool = part.get("tool") or ""
+            # The command text arrives with the event (state.input.command);
+            # it makes the note describe what actually runs.
+            state = part.get("state") or {}
+            inp = state.get("input") if isinstance(state.get("input"), dict) else {}
+            cmd = inp.get("command") if isinstance(inp.get("command"), str) else ""
             try:
-                speaker.maybe_speak(tool)
+                speaker.maybe_speak(tool, cmd or "")
             except Exception:
                 pass
     except Exception:

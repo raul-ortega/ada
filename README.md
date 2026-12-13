@@ -10,7 +10,7 @@ Named after Ada Lovelace, the first programmer in history.
 - **100% local speech-to-text**: faster-whisper on CPU; your audio never leaves the machine.
 - **Multilingual text-to-speech**: answers are read aloud **in the language they are written in** (es/en/fr/de/it/pt/ca) with automatic language detection. TTS backends: edge-tts (neural, online), piper (100% local) and espeak-ng (last resort).
 - **Spoken summaries**: the model compresses each answer into a short spoken reply instead of reading the whole result (the full answer stays in the session). Disable with `ADA_SPEAK_SUMMARY=0`.
-- **Interim progress voice**: while the agent works, Ada speaks a brief note as each tool/step starts ("Running a command…", "Reading files…") so you hear the steps advancing — not only the final answer. Throttled (max one note every `ADA_INTERIM_INTERVAL` s). Disable with `ADA_INTERIM_SPEAK=0`.
+- **Interim progress voice**: while the agent works, Ada speaks a brief note describing what each step does in a few words ("Checking the repository…", "Compiling the project…" — without naming files) so you hear the steps advancing — not only the final answer. Throttled (max one note every `ADA_INTERIM_INTERVAL` s). Disable with `ADA_INTERIM_SPEAK=0`.
 - **Persistent, resumable sessions**: everything Ada does stays in an OpenCode session you can reopen by hand at any time.
 - **Voice mode in any project**: a global OpenCode plugin (`/ada`) adds continuous voice to any TUI session.
 - **Optional wake word**: forward only the utterances that contain it.
@@ -124,7 +124,7 @@ On top of `ada`'s voice loop, the project ships a global OpenCode plugin that lo
 
 - **Voice mode (`/ada on` / `/ada off`; a bare `/ada` also turns it on)**: continuous voice in the active TUI session — you record via microphone (auto VAD), it is transcribed locally and sent to that session; then it listens again for the next command without typing anything. While the answer is being read aloud, recording pauses so it does not capture itself.
 - **Read-aloud (output)**: when the active session finishes its turn, a short **model summary** of the final answer is read through the same channel as `ada` (the full answer stays in the session); the voice follows the language of the text. `ADA_SPEAK_SUMMARY=0` reads the full answer instead.
-- **Interim progress (output)**: while the turn runs, a brief note is spoken as each tool/step starts ("Running a command…"), throttled to one note every `ADA_INTERIM_INTERVAL` s and only for the focused session. `ADA_INTERIM_SPEAK=0` disables it.
+- **Interim progress (output)**: while the turn runs, a brief note describing what each step does is spoken ("Checking the repository…", without naming files), throttled to one note every `ADA_INTERIM_INTERVAL` s and only for the focused session. `ADA_INTERIM_SPEAK=0` disables it.
 - **Voice focus**: only the session you are working on is read aloud. Without a recorded focus, all are read.
 - It skips `ada`'s own voice session (to avoid speaking twice) and child sessions (subagents). If a new answer arrives while one is being read, the previous one is cut.
 - **Locating the ada project**: the plugin is installed as a symlink into the repo and finds it automatically (scripts, `.env`, log). If you move or copy the plugin elsewhere, set `ADA_VOICE_HOME=/path/to/ada`.
